@@ -828,6 +828,7 @@ if (process.argv.includes('--stdio')) {
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
     }
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -905,16 +906,40 @@ export async function callMcpServer<T = unknown>(
     headers['Authorization'] = `Bearer ${bearerToken}`;
   }
 
-  const response = await fetch(endpointUrl, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id: Date.now(),
-      method,
-      params,
-    }),
-  });
+  let response: globalThis.Response;
+  try {
+    response = await fetch(endpointUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: Date.now(),
+        method,
+        params,
+      }),
+    });
+  } catch (err: any) {
+    const isHttpsPage = typeof window !== 'undefined' && window.location.protocol === 'https:';
+    const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
+    const isLocalHttp = /^http:\/\/(127\.0\.0\.1|localhost)/i.test(endpointUrl);
+
+    if (isLocalHttp) {
+      const reasons = [
+        '1) ยังไม่ได้ดาวน์โหลดและรันไฟล์ express-mcp-bridge.mjs บนเครื่อง Windows (node express-mcp-bridge.mjs)',
+      ];
+      if (isHttpsPage && isInIframe) {
+        reasons.push(
+          '2) หน้าเว็บกำลังทำงานบน HTTPS ภายใน iframe ซึ่งเบราว์เซอร์บล็อกการเรียก http://127.0.0.1 โดยอัตโนมัติ (แนะนำให้เปิดแอปในแท็บใหม่ หรือใช้ Cloudflare Tunnel/ngrok เป็น URL https:// หรือกด "ส่งออก Express .TXT (TIS-620)" แทน)'
+        );
+      } else if (isHttpsPage) {
+        reasons.push(
+          '2) เบราว์เซอร์บล็อกการเรียกจาก HTTPS ไปยัง HTTP localhost (Private Network Access) กรุณาอนุญาต Local Network Access ในเบราว์เซอร์ หรือดาวน์โหลดไฟล์ .TXT (TIS-620) นำเข้าโปรแกรม Express โดยตรง'
+        );
+      }
+      throw new Error(`เชื่อมต่อ ${endpointUrl} ไม่ได้ — ${reasons.join(' | ')}`);
+    }
+    throw new Error(err?.message || 'ไม่สามารถเชื่อมต่อ MCP Server ได้');
+  }
 
   const data = await response.json().catch(() => null);
   if (!response.ok) {
