@@ -11,6 +11,7 @@ import {
   Settings,
   X,
   Landmark,
+  PlugZap,
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -50,6 +51,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const analysisItems = [
     { id: 'projects', label: 'โครงการและงบประมาณ', icon: FolderKanban },
     { id: 'reports', label: 'รายงานสรุปและส่งออก', icon: FileSpreadsheet },
+    { id: 'express_mcp', label: 'เชื่อมต่อ MCP & Express', icon: PlugZap },
   ];
 
   const adminNavItems = [

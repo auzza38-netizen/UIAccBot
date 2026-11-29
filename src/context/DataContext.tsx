@@ -30,6 +30,8 @@ import {
   DashboardFilters,
   BankAccount,
   StatementRecord,
+  ExpressAccountMapping,
+  ExpressIntegrationConfig,
 } from '../types';
 import {
   DEFAULT_CATEGORIES,
@@ -120,6 +122,13 @@ interface DataContextType {
     updateBalance?: boolean
   ) => Promise<string>;
   deleteStatementRecord: (statementId: string) => Promise<void>;
+  // Express Accounting & MCP Integration
+  expressMappings: ExpressAccountMapping[];
+  expressMappingsMap: Record<string, ExpressAccountMapping>;
+  expressConfig: ExpressIntegrationConfig | null;
+  saveExpressMapping: (mapping: ExpressAccountMapping) => Promise<void>;
+  saveAllExpressMappings: (mappings: ExpressAccountMapping[]) => Promise<void>;
+  saveExpressConfig: (config: ExpressIntegrationConfig) => Promise<void>;
   // Lookup maps
   projectsMap: Record<string, Project>;
   categoriesMap: Record<string, ExpenseCategory>;
@@ -164,6 +173,8 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
   const [statementRecords, setStatementRecords] = useState<StatementRecord[]>([]);
+  const [expressMappings, setExpressMappings] = useState<ExpressAccountMapping[]>([]);
+  const [expressConfig, setExpressConfig] = useState<ExpressIntegrationConfig | null>(null);
 
   const [loadingData, setLoadingData] = useState<boolean>(false);
   const [pendingWrites, setPendingWrites] = useState<number>(0);
@@ -236,6 +247,8 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setAuditLogs([]);
       setBankAccounts([]);
       setStatementRecords([]);
+      setExpressMappings([]);
+      setExpressConfig(null);
       setLoadingData(false);
       return;
     }
@@ -246,8 +259,28 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setLoadingData(true);
     const loadedCollections = new Set<string>();
     const expectedCollections = canListAll
-      ? ['projects', 'categories', 'receipts', 'bankAccounts', 'statements', 'auditLogs', 'users', 'userInvites']
-      : ['projects', 'categories', 'receipts', 'bankAccounts', 'statements', 'auditLogs'];
+      ? [
+          'projects',
+          'categories',
+          'receipts',
+          'bankAccounts',
+          'statements',
+          'auditLogs',
+          'expressMappings',
+          'expressIntegrations',
+          'users',
+          'userInvites',
+        ]
+      : [
+          'projects',
+          'categories',
+          'receipts',
+          'bankAccounts',
+          'statements',
+          'auditLogs',
+          'expressMappings',
+          'expressIntegrations',
+        ];
 
     const markLoaded = (name: string) => {
       loadedCollections.add(name);
@@ -595,6 +628,73 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setInviteDocs([]);
     }
 
+    // 9. Express Accounting COA Mappings
+    unsubscribers.push(
+      onSnapshot(
+        collection(db, 'expressMappings'),
+        (snap) => {
+          const list: ExpressAccountMapping[] = snap.docs.map((d) => {
+            const data = d.data() as Record<string, any>;
+            return {
+              categoryId: data.categoryId || d.id,
+              categoryName: data.categoryName || '',
+              expressAccountCode: data.expressAccountCode || '5390-01',
+              expressAccountName: data.expressAccountName || '',
+              expressVatAccountCode: data.expressVatAccountCode || '1154-01',
+              expressWhtAccountCode: data.expressWhtAccountCode || '2134-01',
+              expressCreditAccountCode: data.expressCreditAccountCode || '1112-01',
+              expressDocType: data.expressDocType || 'PV',
+              expressDepartmentCode: data.expressDepartmentCode || '',
+              updatedBy: data.updatedBy || '',
+              createdAt: normalizeTimestamp(data.createdAt),
+              updatedAt: normalizeTimestamp(data.updatedAt),
+            };
+          });
+          setExpressMappings(list);
+          markLoaded('expressMappings');
+        },
+        handleListenerError('expressMappings')
+      )
+    );
+
+    // 10. Express Integration Config
+    const expressCfgQ = canListAll
+      ? collection(db, 'expressIntegrations')
+      : query(collection(db, 'expressIntegrations'), where('updatedBy', '==', currentUser.uid));
+
+    unsubscribers.push(
+      onSnapshot(
+        expressCfgQ,
+        (snap) => {
+          if (snap.empty) {
+            setExpressConfig(null);
+          } else {
+            const primaryDoc =
+              snap.docs.find((d) => d.id === 'default_express') || snap.docs[0];
+            const data = primaryDoc.data() as Record<string, any>;
+            setExpressConfig({
+              configId: data.configId || primaryDoc.id,
+              expressVersion: data.expressVersion || 'Express_V1_5',
+              dataDirectory: data.dataDirectory || 'C:\\ExpressI\\DATA',
+              companyCode: data.companyCode || 'COMP01',
+              localMcpBridgeUrl: data.localMcpBridgeUrl || 'http://127.0.0.1:3845/mcp',
+              defaultVatAccountCode: data.defaultVatAccountCode || '1154-01',
+              defaultWhtAccountCode: data.defaultWhtAccountCode || '2134-01',
+              defaultCashAccountCode: data.defaultCashAccountCode || '1111-01',
+              defaultBankAccountCode: data.defaultBankAccountCode || '1112-01',
+              defaultApAccountCode: data.defaultApAccountCode || '2111-01',
+              encoding: data.encoding || 'TIS-620',
+              updatedBy: data.updatedBy || '',
+              createdAt: normalizeTimestamp(data.createdAt),
+              updatedAt: normalizeTimestamp(data.updatedAt),
+            });
+          }
+          markLoaded('expressIntegrations');
+        },
+        handleListenerError('expressIntegrations')
+      )
+    );
+
     return () => {
       unsubscribers.forEach((unsub) => unsub());
     };
@@ -688,6 +788,14 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
     return map;
   }, [users]);
+
+  const expressMappingsMap = React.useMemo(() => {
+    const map: Record<string, ExpressAccountMapping> = {};
+    expressMappings.forEach((m) => {
+      map[m.categoryId] = m;
+    });
+    return map;
+  }, [expressMappings]);
 
   // Seed sample business data to Firebase (Admin utility in Settings & empty dashboard)
   const seedSampleDataToFirebase = async () => {
@@ -1971,6 +2079,174 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
   };
 
+  // ==================== EXPRESS ACCOUNTING & MCP OPERATIONS ====================
+  const saveExpressMapping = async (mapping: ExpressAccountMapping): Promise<void> => {
+    if (!currentUser || !isAdmin) throw new Error('เฉพาะ Master Admin เท่านั้นที่แก้ไขผังบัญชี Express ได้');
+    const path = `expressMappings/${mapping.categoryId}`;
+
+    await runWithSaving('กำลังบันทึกการจับคู่ผังบัญชี Express...', async () => {
+      try {
+        const ref = doc(db, 'expressMappings', mapping.categoryId);
+        const snap = await getDoc(ref);
+        if (snap.exists()) {
+          await updateDoc(
+            ref,
+            sanitizeForFirestore({
+              categoryName: capString(mapping.categoryName, 120),
+              expressAccountCode: capString(mapping.expressAccountCode, 40),
+              expressAccountName: capString(mapping.expressAccountName, 160),
+              expressVatAccountCode: capString(mapping.expressVatAccountCode || '1154-01', 40),
+              expressWhtAccountCode: capString(mapping.expressWhtAccountCode || '2134-01', 40),
+              expressCreditAccountCode: capString(mapping.expressCreditAccountCode, 40),
+              expressDocType: mapping.expressDocType,
+              expressDepartmentCode: capString(mapping.expressDepartmentCode || '', 40),
+              updatedBy: currentUser.uid,
+              updatedAt: serverTimestamp(),
+            })
+          );
+        } else {
+          await setDoc(
+            ref,
+            sanitizeForFirestore({
+              categoryId: mapping.categoryId,
+              categoryName: capString(mapping.categoryName, 120),
+              expressAccountCode: capString(mapping.expressAccountCode, 40),
+              expressAccountName: capString(mapping.expressAccountName, 160),
+              expressVatAccountCode: capString(mapping.expressVatAccountCode || '1154-01', 40),
+              expressWhtAccountCode: capString(mapping.expressWhtAccountCode || '2134-01', 40),
+              expressCreditAccountCode: capString(mapping.expressCreditAccountCode, 40),
+              expressDocType: mapping.expressDocType,
+              expressDepartmentCode: capString(mapping.expressDepartmentCode || '', 40),
+              updatedBy: currentUser.uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            })
+          );
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, path);
+      }
+
+      await appendAuditLog(
+        'Save Express COA Mapping',
+        'expressMapping',
+        mapping.categoryId,
+        `${mapping.categoryName} -> ${mapping.expressAccountCode} (${mapping.expressDocType})`
+      );
+    });
+  };
+
+  const saveAllExpressMappings = async (mappingsList: ExpressAccountMapping[]): Promise<void> => {
+    if (!currentUser || !isAdmin) throw new Error('เฉพาะ Master Admin เท่านั้นที่แก้ไขผังบัญชี Express ได้');
+    if (mappingsList.length === 0) return;
+
+    await runWithSaving('กำลังบันทึกผังบัญชี Express ทั้งหมดเข้า Firebase...', async () => {
+      try {
+        const snaps = await Promise.all(
+          mappingsList.map((m) => getDoc(doc(db, 'expressMappings', m.categoryId)))
+        );
+        const batch = writeBatch(db);
+        mappingsList.forEach((m, idx) => {
+          const ref = doc(db, 'expressMappings', m.categoryId);
+          if (snaps[idx].exists()) {
+            batch.update(
+              ref,
+              sanitizeForFirestore({
+                categoryName: capString(m.categoryName, 120),
+                expressAccountCode: capString(m.expressAccountCode, 40),
+                expressAccountName: capString(m.expressAccountName, 160),
+                expressVatAccountCode: capString(m.expressVatAccountCode || '1154-01', 40),
+                expressWhtAccountCode: capString(m.expressWhtAccountCode || '2134-01', 40),
+                expressCreditAccountCode: capString(m.expressCreditAccountCode, 40),
+                expressDocType: m.expressDocType,
+                expressDepartmentCode: capString(m.expressDepartmentCode || '', 40),
+                updatedBy: currentUser.uid,
+                updatedAt: serverTimestamp(),
+              })
+            );
+          } else {
+            batch.set(
+              ref,
+              sanitizeForFirestore({
+                categoryId: m.categoryId,
+                categoryName: capString(m.categoryName, 120),
+                expressAccountCode: capString(m.expressAccountCode, 40),
+                expressAccountName: capString(m.expressAccountName, 160),
+                expressVatAccountCode: capString(m.expressVatAccountCode || '1154-01', 40),
+                expressWhtAccountCode: capString(m.expressWhtAccountCode || '2134-01', 40),
+                expressCreditAccountCode: capString(m.expressCreditAccountCode, 40),
+                expressDocType: m.expressDocType,
+                expressDepartmentCode: capString(m.expressDepartmentCode || '', 40),
+                updatedBy: currentUser.uid,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              })
+            );
+          }
+        });
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, 'expressMappings/batch');
+      }
+
+      await appendAuditLog(
+        'Save All Express COA Mappings',
+        'expressMapping',
+        'batch_coa',
+        `Saved ${mappingsList.length} Express COA mappings`
+      );
+    });
+  };
+
+  const saveExpressConfig = async (cfg: ExpressIntegrationConfig): Promise<void> => {
+    if (!currentUser || !isAdmin) throw new Error('เฉพาะ Master Admin เท่านั้นที่บันทึกการตั้งค่า Express ได้');
+    const configId = cfg.configId || 'default_express';
+    const path = `expressIntegrations/${configId}`;
+
+    await runWithSaving('กำลังบันทึกการตั้งค่าการเชื่อมต่อ Express MCP...', async () => {
+      try {
+        const ref = doc(db, 'expressIntegrations', configId);
+        const snap = await getDoc(ref);
+        const commonFields = {
+          expressVersion: cfg.expressVersion,
+          dataDirectory: capString(cfg.dataDirectory || 'C:\\ExpressI\\DATA', 260),
+          companyCode: capString(cfg.companyCode || 'COMP01', 40),
+          localMcpBridgeUrl: capString(cfg.localMcpBridgeUrl || 'http://127.0.0.1:3845/mcp', 300),
+          defaultVatAccountCode: capString(cfg.defaultVatAccountCode || '1154-01', 40),
+          defaultWhtAccountCode: capString(cfg.defaultWhtAccountCode || '2134-01', 40),
+          defaultCashAccountCode: capString(cfg.defaultCashAccountCode || '1111-01', 40),
+          defaultBankAccountCode: capString(cfg.defaultBankAccountCode || '1112-01', 40),
+          defaultApAccountCode: capString(cfg.defaultApAccountCode || '2111-01', 40),
+          encoding: cfg.encoding,
+          updatedBy: currentUser.uid,
+          updatedAt: serverTimestamp(),
+        };
+
+        if (snap.exists()) {
+          await updateDoc(ref, sanitizeForFirestore(commonFields));
+        } else {
+          await setDoc(
+            ref,
+            sanitizeForFirestore({
+              configId,
+              ...commonFields,
+              createdAt: serverTimestamp(),
+            })
+          );
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, path);
+      }
+
+      await appendAuditLog(
+        'Save Express MCP Config',
+        'expressIntegration',
+        configId,
+        `Version ${cfg.expressVersion}, Dir: ${cfg.dataDirectory}, Encoding: ${cfg.encoding}`
+      );
+    });
+  };
+
   return (
     <DataContext.Provider
       value={{
@@ -2008,6 +2284,12 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         deleteBankAccount,
         saveStatementRecord,
         deleteStatementRecord,
+        expressMappings,
+        expressMappingsMap,
+        expressConfig,
+        saveExpressMapping,
+        saveAllExpressMappings,
+        saveExpressConfig,
         projectsMap,
         categoriesMap,
         usersMap,

@@ -14,6 +14,7 @@ import { UserManagementPage } from './components/UserManagementPage';
 import { CategoriesPage } from './components/CategoriesPage';
 import { SettingsPage } from './components/SettingsPage';
 import { CurrentAssetsPage } from './components/CurrentAssetsPage';
+import { ExpressMcpPage } from './components/ExpressMcpPage';
 import { CurrentAssetsSummaryWidget } from './components/CurrentAssetsSummaryWidget';
 import { ReceiptUploadModal } from './components/ReceiptUploadModal';
 import { ReceiptDetailModal } from './components/ReceiptDetailModal';
@@ -1069,6 +1070,8 @@ function MainLayout() {
               <ReportsPage />
             </div>
           )}
+
+          {activeTab === 'express_mcp' && <ExpressMcpPage />}
 
           {activeTab === 'users' && isAdmin && <UserManagementPage />}
 

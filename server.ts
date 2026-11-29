@@ -1,0 +1,1020 @@
+import express, { type Request, type Response, type NextFunction } from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// ==================== FIREBASE CONFIG & JWKS CACHE ====================
+interface FirebaseAppletConfig {
+  projectId?: string;
+}
+
+function loadFirebaseProjectId(): string {
+  if (process.env.VITE_FIREBASE_PROJECT_ID) {
+    return process.env.VITE_FIREBASE_PROJECT_ID.trim();
+  }
+  try {
+    const configPath = path.join(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(configPath)) {
+      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as FirebaseAppletConfig;
+      if (parsed.projectId) return parsed.projectId.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
+const GOOGLE_JWKS_URL =
+  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+
+interface CachedJwks {
+  keys: Record<string, crypto.JsonWebKey>;
+  expiresAt: number;
+}
+
+let jwksCache: CachedJwks | null = null;
+
+async function getGoogleJwks(): Promise<Record<string, crypto.JsonWebKey>> {
+  const now = Date.now();
+  if (jwksCache && now < jwksCache.expiresAt) {
+    return jwksCache.keys;
+  }
+  const resp = await fetch(GOOGLE_JWKS_URL);
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch Google JWKS (${resp.status})`);
+  }
+  const body = (await resp.json()) as { keys?: Array<crypto.JsonWebKey & { kid?: string }> };
+  const keyMap: Record<string, crypto.JsonWebKey> = {};
+  for (const k of body.keys || []) {
+    if (k.kid) keyMap[k.kid] = k;
+  }
+  const cacheControl = resp.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/);
+  const ttlMs = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) * 1000 : 3600_000;
+  jwksCache = { keys: keyMap, expiresAt: now + ttlMs };
+  return keyMap;
+}
+
+function decodeBase64Url(segment: string): Buffer {
+  const padded = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  return Buffer.from(padded + '='.repeat(padLen), 'base64');
+}
+
+interface VerifiedAuthPrincipal {
+  mode: 'api_token' | 'firebase_id_token';
+  uid: string;
+  email?: string;
+}
+
+async function verifyFirebaseIdToken(token: string): Promise<VerifiedAuthPrincipal | null> {
+  if (!FIREBASE_PROJECT_ID) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+
+  let header: { alg?: string; kid?: string };
+  let payload: {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    email?: string;
+    email_verified?: boolean;
+  };
+
+  try {
+    header = JSON.parse(decodeBase64Url(parts[0]).toString('utf-8'));
+    payload = JSON.parse(decodeBase64Url(parts[1]).toString('utf-8'));
+  } catch {
+    return null;
+  }
+
+  if (header.alg !== 'RS256' || !header.kid) return null;
+
+  const jwks = await getGoogleJwks();
+  const jwk = jwks[header.kid];
+  if (!jwk) return null;
+
+  const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+  const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`, 'utf-8');
+  const signature = decodeBase64Url(parts[2]);
+  const isSignatureValid = crypto.verify('RSA-SHA256', signingInput, publicKey, signature);
+  if (!isSignatureValid) return null;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== FIREBASE_PROJECT_ID) return null;
+  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) return null;
+  if (!payload.sub || typeof payload.sub !== 'string') return null;
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) return null;
+  if (payload.email_verified !== true) return null;
+
+  return {
+    mode: 'firebase_id_token',
+    uid: payload.sub,
+    email: payload.email,
+  };
+}
+
+function timingSafeCompareToken(provided: string, expected: string): boolean {
+  const hashA = crypto.createHash('sha256').update(provided).digest();
+  const hashB = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+async function authenticateMcpRequest(req: Request): Promise<VerifiedAuthPrincipal | null> {
+  const authHeader = req.headers.authorization || '';
+  const customHeader = typeof req.headers['x-mcp-token'] === 'string' ? req.headers['x-mcp-token'] : '';
+  let bearerToken = '';
+
+  if (authHeader.startsWith('Bearer ')) {
+    bearerToken = authHeader.slice(7).trim();
+  } else if (customHeader) {
+    bearerToken = customHeader.trim();
+  }
+
+  if (!bearerToken) return null;
+
+  const configuredToken = (process.env.MCP_API_TOKEN || '').trim();
+  if (configuredToken.length >= 8 && timingSafeCompareToken(bearerToken, configuredToken)) {
+    return {
+      mode: 'api_token',
+      uid: 'mcp_service_client',
+    };
+  }
+
+  if (bearerToken.split('.').length === 3) {
+    try {
+      return await verifyFirebaseIdToken(bearerToken);
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+// ==================== THAI EXPRESS ACCOUNTING MCP ENGINE ====================
+interface ExpressCoaEntry {
+  accountCode: string;
+  accountName: string;
+  accountGroup: 'ASSET' | 'LIABILITY' | 'EXPENSE';
+  categoryIdHint?: string;
+}
+
+const EXPRESS_STANDARD_COA: ExpressCoaEntry[] = [
+  { accountCode: '1111-01', accountName: 'เงินสดในมือ (Petty Cash / Cash)', accountGroup: 'ASSET' },
+  { accountCode: '1112-01', accountName: 'เงินฝากธนาคาร - ออมทรัพย์', accountGroup: 'ASSET' },
+  { accountCode: '1112-02', accountName: 'เงินฝากธนาคาร - กระแสรายวัน', accountGroup: 'ASSET' },
+  { accountCode: '1154-01', accountName: 'ภาษีซื้อ (Input VAT 7%)', accountGroup: 'ASSET' },
+  { accountCode: '1154-02', accountName: 'ภาษีซื้อยังไม่ถึงกำหนด', accountGroup: 'ASSET' },
+  { accountCode: '2111-01', accountName: 'เจ้าหนี้การค้าในประเทศ (AP)', accountGroup: 'LIABILITY' },
+  { accountCode: '2134-01', accountName: 'ภาษีเงินได้หัก ณ ที่จ่ายค้างจ่าย (ภ.ง.ด.3/53)', accountGroup: 'LIABILITY' },
+  { accountCode: '5120-01', accountName: 'ค่าน้ำมันเชื้อเพลิงและพาหนะ', accountGroup: 'EXPENSE', categoryIdHint: 'cat-fuel' },
+  { accountCode: '5120-02', accountName: 'ค่าทางด่วนและที่จอดรถ', accountGroup: 'EXPENSE', categoryIdHint: 'cat-toll' },
+  { accountCode: '5120-03', accountName: 'ค่าตั๋วโดยสารและเดินทาง', accountGroup: 'EXPENSE', categoryIdHint: 'cat-fare' },
+  { accountCode: '5130-01', accountName: 'ค่าที่พักและโรงแรม', accountGroup: 'EXPENSE', categoryIdHint: 'cat-hotel' },
+  { accountCode: '5130-02', accountName: 'ค่าอาหารและรับรอง', accountGroup: 'EXPENSE', categoryIdHint: 'cat-food' },
+  { accountCode: '5210-01', accountName: 'ค่าวัสดุสิ้นเปลืองสำนักงาน', accountGroup: 'EXPENSE', categoryIdHint: 'cat-supplies' },
+  { accountCode: '5210-02', accountName: 'ค่าอุปกรณ์คอมพิวเตอร์และซอฟต์แวร์', accountGroup: 'EXPENSE', categoryIdHint: 'cat-hardware' },
+  { accountCode: '5220-01', accountName: 'ค่าบริการและจ้างทำของ', accountGroup: 'EXPENSE', categoryIdHint: 'cat-service' },
+  { accountCode: '5220-02', accountName: 'ค่าที่ปรึกษาและวิชาชีพ', accountGroup: 'EXPENSE', categoryIdHint: 'cat-consultant' },
+  { accountCode: '5230-01', accountName: 'ค่าไฟฟ้าและน้ำประปา', accountGroup: 'EXPENSE', categoryIdHint: 'cat-utilities' },
+  { accountCode: '5230-02', accountName: 'ค่าโทรศัพท์และอินเทอร์เน็ต', accountGroup: 'EXPENSE', categoryIdHint: 'cat-telecom' },
+  { accountCode: '5390-01', accountName: 'ค่าใช้จ่ายดำเนินงานเบ็ดเตล็ด', accountGroup: 'EXPENSE', categoryIdHint: 'cat-other' },
+];
+
+const EXPRESS_DBF_SCHEMA_RESOURCE = {
+  software: 'Express Accounting (โปรแกรมบัญชี Express V1.0 / V1.5)',
+  defaultEncoding: 'TIS-620 (Windows-874)',
+  tables: [
+    {
+      table: 'GLACC.DBF',
+      description: 'ตารางผังบัญชีหลัก (Chart of Accounts)',
+      fields: [
+        { name: 'ACCNUM', type: 'C', width: 15, desc: 'เลขที่บัญชี เช่น 5120-01' },
+        { name: 'ACCNAM', type: 'C', width: 50, desc: 'ชื่อบัญชีภาษาไทย (TIS-620)' },
+        { name: 'ACCNAM2', type: 'C', width: 50, desc: 'ชื่อบัญชีภาษาอังกฤษ' },
+        { name: 'LEVEL', type: 'N', width: 2, desc: 'ระดับบัญชี (1-5)' },
+        { name: 'ACCTYP', type: 'C', width: 1, desc: '0=หมวดย่อย/บัญชีย่อย, 1=บัญชีคุม' },
+      ],
+    },
+    {
+      table: 'GLJRNL.DBF',
+      description: 'สมุดรายวันทั่วไป / ใบสำคัญจ่าย (Journal Voucher Header & Lines)',
+      fields: [
+        { name: 'VOUCHER', type: 'C', width: 12, desc: 'เลขที่ใบสำคัญ เช่น PV2611001' },
+        { name: 'VOUDAT', type: 'D', width: 8, desc: 'วันที่ใบสำคัญ (YYYYMMDD)' },
+        { name: 'DEPCOD', type: 'C', width: 10, desc: 'รหัสแผนก/โครงการ' },
+        { name: 'ACCNUM', type: 'C', width: 15, desc: 'รหัสผังบัญชี Dr./Cr.' },
+        { name: 'DESCRIP', type: 'C', width: 60, desc: 'คำอธิบายรายการ' },
+        { name: 'DEBIT', type: 'N', width: 15, decimals: 2, desc: 'จำนวนเงินเดบิต' },
+        { name: 'CREDIT', type: 'N', width: 15, decimals: 2, desc: 'จำนวนเงินเครดิต' },
+      ],
+    },
+    {
+      table: 'ISVAT.DBF',
+      description: 'แฟ้มภาษีซื้อ-ภาษีขาย (Purchase/Sales Input VAT Ledger)',
+      fields: [
+        { name: 'VATPRD', type: 'C', width: 6, desc: 'งวดภาษี YYYYMM' },
+        { name: 'DOCDAT', type: 'D', width: 8, desc: 'วันที่ใบกำกับภาษี' },
+        { name: 'DOCNUM', type: 'C', width: 15, desc: 'เลขที่ใบกำกับภาษี' },
+        { name: 'DESCRIP', type: 'C', width: 50, desc: 'ชื่อผู้ขาย/ผู้ให้บริการ' },
+        { name: 'TAXID', type: 'C', width: 13, desc: 'เลขประจำตัวผู้เสียภาษี 13 หลัก' },
+        { name: 'AMT01', type: 'N', width: 15, decimals: 2, desc: 'มูลค่าสินค้า/บริการก่อนภาษี' },
+        { name: 'VAT01', type: 'N', width: 15, decimals: 2, desc: 'ภาษีมูลค่าเพิ่ม 7%' },
+      ],
+    },
+    {
+      table: 'APMAS.DBF',
+      description: 'แฟ้มทะเบียนเจ้าหนี้ (Vendor Master)',
+      fields: [
+        { name: 'SUPCOD', type: 'C', width: 10, desc: 'รหัสผู้จำหน่าย' },
+        { name: 'SUPNAM', type: 'C', width: 60, desc: 'ชื่อผู้จำหน่าย' },
+        { name: 'TAXID', type: 'C', width: 13, desc: 'เลขประจำตัวผู้เสียภาษี 13 หลัก' },
+        { name: 'ADDR01', type: 'C', width: 60, desc: 'ที่อยู่บรรทัด 1' },
+      ],
+    },
+  ],
+};
+
+function round2(n: number): number {
+  return Math.round((Number(n) || 0) * 100) / 100;
+}
+
+function capStr(val: unknown, maxLen: number): string {
+  const s = typeof val === 'string' ? val.trim() : '';
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+interface IncomingReceiptArg {
+  receiptId?: string;
+  receiptNumber?: string;
+  documentDate?: string;
+  documentType?: string;
+  vendorName?: string;
+  vendorTaxId?: string;
+  categoryId?: string;
+  projectCode?: string;
+  subtotal?: number;
+  vatAmount?: number;
+  withholdingTax?: number;
+  discount?: number;
+  grandTotal?: number;
+  paymentMethod?: string;
+}
+
+interface IncomingMappingArg {
+  categoryId?: string;
+  expressAccountCode?: string;
+  expressAccountName?: string;
+  expressVatAccountCode?: string;
+  expressWhtAccountCode?: string;
+  expressCreditAccountCode?: string;
+  expressDocType?: string;
+  expressDepartmentCode?: string;
+}
+
+function findDefaultCoaForCategory(categoryId: string): ExpressCoaEntry {
+  const matched = EXPRESS_STANDARD_COA.find((c) => c.categoryIdHint === categoryId);
+  return matched || EXPRESS_STANDARD_COA[EXPRESS_STANDARD_COA.length - 1];
+}
+
+function resolveCreditAccount(paymentMethod: string, fallbackCode?: string): { code: string; name: string } {
+  if (fallbackCode) {
+    const known = EXPRESS_STANDARD_COA.find((c) => c.accountCode === fallbackCode);
+    return { code: fallbackCode, name: known?.accountName || 'บัญชีคู่ค้า/เงินจ่าย' };
+  }
+  const pm = paymentMethod.toLowerCase();
+  if (pm.includes('เชื่อ') || pm.includes('เจ้าหนี้') || pm.includes('ap') || pm.includes('credit')) {
+    return { code: '2111-01', name: 'เจ้าหนี้การค้าในประเทศ (AP)' };
+  }
+  if (pm.includes('โอน') || pm.includes('ธนาคาร') || pm.includes('promptpay') || pm.includes('bank')) {
+    return { code: '1112-01', name: 'เงินฝากธนาคาร - ออมทรัพย์' };
+  }
+  return { code: '1111-01', name: 'เงินสดในมือ (Petty Cash / Cash)' };
+}
+
+function buildVouchersFromToolArgs(
+  receipts: IncomingReceiptArg[],
+  mappingsList: IncomingMappingArg[]
+) {
+  const mappingByCat = new Map<string, IncomingMappingArg>();
+  for (const m of mappingsList) {
+    if (m.categoryId) mappingByCat.set(m.categoryId, m);
+  }
+
+  const vouchers = receipts.slice(0, 200).map((r, idx) => {
+    const catId = capStr(r.categoryId || 'cat-other', 64);
+    const customMap = mappingByCat.get(catId);
+    const defaultCoa = findDefaultCoaForCategory(catId);
+    const expenseCode = capStr(customMap?.expressAccountCode || defaultCoa.accountCode, 20);
+    const expenseName = capStr(customMap?.expressAccountName || defaultCoa.accountName, 80);
+    const vatCode = capStr(customMap?.expressVatAccountCode || '1154-01', 20);
+    const whtCode = capStr(customMap?.expressWhtAccountCode || '2134-01', 20);
+    const docType = ['PV', 'PC', 'AP', 'JV'].includes(String(customMap?.expressDocType || ''))
+      ? String(customMap?.expressDocType)
+      : r.paymentMethod?.includes('เชื่อ')
+      ? 'AP'
+      : 'PV';
+
+    const rawDate = capStr(r.documentDate || new Date().toISOString().slice(0, 10), 10);
+    const compactDate = rawDate.replace(/-/g, '').slice(0, 8);
+    const voucherNo = `${docType}${compactDate.slice(2, 6)}${String(idx + 1).padStart(3, '0')}`;
+    const deptCode = capStr(customMap?.expressDepartmentCode || r.projectCode || 'GEN', 10);
+    const vendorName = capStr(r.vendorName || 'ผู้จำหน่ายทั่วไป', 60);
+    const docNum = capStr(r.receiptNumber || `DOC-${idx + 1}`, 15);
+    const taxId = capStr((r.vendorTaxId || '').replace(/\D/g, ''), 13);
+
+    const vat = round2(Math.max(0, Number(r.vatAmount) || 0));
+    const wht = round2(Math.max(0, Number(r.withholdingTax) || 0));
+    const discount = round2(Math.max(0, Number(r.discount) || 0));
+    const grandTotal = round2(Math.max(0, Number(r.grandTotal) || 0));
+    let netExpense = round2(Math.max(0, (Number(r.subtotal) || 0) - discount));
+    if (netExpense === 0 && grandTotal > 0) {
+      netExpense = round2(Math.max(0, grandTotal - vat + wht));
+    }
+
+    const creditAcc = resolveCreditAccount(r.paymentMethod || 'เงินสด', customMap?.expressCreditAccountCode);
+    const netPayable = round2(Math.max(0, netExpense + vat - wht));
+
+    const lines: Array<{
+      seq: number;
+      accountCode: string;
+      accountName: string;
+      description: string;
+      debit: number;
+      credit: number;
+    }> = [
+      {
+        seq: 1,
+        accountCode: expenseCode,
+        accountName: expenseName,
+        description: capStr(`${vendorName} (${docNum})`, 60),
+        debit: netExpense,
+        credit: 0,
+      },
+    ];
+
+    if (vat > 0) {
+      lines.push({
+        seq: lines.length + 1,
+        accountCode: vatCode,
+        accountName: 'ภาษีซื้อ (Input VAT 7%)',
+        description: capStr(`ภาษีซื้อ ${docNum} ${vendorName}`, 60),
+        debit: vat,
+        credit: 0,
+      });
+    }
+
+    if (wht > 0) {
+      lines.push({
+        seq: lines.length + 1,
+        accountCode: whtCode,
+        accountName: 'ภาษีหัก ณ ที่จ่ายค้างจ่าย',
+        description: capStr(`หัก ณ ที่จ่าย ${docNum} ${vendorName}`, 60),
+        debit: 0,
+        credit: wht,
+      });
+    }
+
+    lines.push({
+      seq: lines.length + 1,
+      accountCode: creditAcc.code,
+      accountName: creditAcc.name,
+      description: capStr(`จ่ายชำระ ${vendorName} (${docNum})`, 60),
+      debit: 0,
+      credit: netPayable,
+    });
+
+    const totalDebit = round2(lines.reduce((s, l) => s + l.debit, 0));
+    const totalCredit = round2(lines.reduce((s, l) => s + l.credit, 0));
+
+    return {
+      voucherNo,
+      docType,
+      docDate: rawDate,
+      departmentCode: deptCode,
+      receiptId: capStr(r.receiptId || '', 64),
+      receiptNumber: docNum,
+      vendorName,
+      vendorTaxId: taxId,
+      hasPurchaseVat: vat > 0,
+      taxBase: netExpense,
+      vatAmount: vat,
+      whtAmount: wht,
+      totalDebit,
+      totalCredit,
+      isBalanced: Math.abs(totalDebit - totalCredit) <= 0.01,
+      lines,
+    };
+  });
+
+  return vouchers;
+}
+
+const MCP_TOOLS = [
+  {
+    name: 'express_get_chart_of_accounts',
+    description:
+      'ดึงผังบัญชีมาตรฐานของโปรแกรมบัญชี Express (GLACC.DBF) พร้อมรหัสบัญชีภาษีซื้อ (1154-01) ภาษีหัก ณ ที่จ่าย (2134-01) และหมวดค่าใช้จ่าย',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        groupFilter: {
+          type: 'string',
+          enum: ['ALL', 'ASSET', 'LIABILITY', 'EXPENSE'],
+          description: 'กรองเฉพาะหมวดบัญชี (ค่าเริ่มต้น ALL)',
+        },
+      },
+    },
+  },
+  {
+    name: 'express_build_journal_vouchers',
+    description:
+      'แปลงรายการใบเสร็จ/ใบกำกับภาษีจาก UiAccBot เป็นใบสำคัญลงบัญชีคู่ (Dr./Cr.) สำหรับสมุดรายวัน Express (GLJRNL) และแฟ้มภาษีซื้อ (ISVAT)',
+    inputSchema: {
+      type: 'object',
+      required: ['receipts'],
+      properties: {
+        receipts: {
+          type: 'array',
+          description: 'รายการใบเสร็จรับเงินที่ต้องการแปลงเป็นคู่บัญชี Express (สูงสุด 200 รายการ)',
+          items: { type: 'object' },
+        },
+        mappings: {
+          type: 'array',
+          description: 'ตารางจับคู่หมวดหมู่กับรหัสผังบัญชี Express',
+          items: { type: 'object' },
+        },
+      },
+    },
+  },
+  {
+    name: 'express_validate_dbf_batch',
+    description:
+      'ตรวจสอบความถูกต้องของชุดข้อมูลใบสำคัญก่อนนำเข้าโปรแกรมบัญชี Express เช่น สมดุล Dr./Cr., เลขผู้เสียภาษี 13 หลักสำหรับภาษีซื้อ และความยาวฟิลด์ .DBF',
+    inputSchema: {
+      type: 'object',
+      required: ['receipts'],
+      properties: {
+        receipts: {
+          type: 'array',
+          items: { type: 'object' },
+        },
+        mappings: {
+          type: 'array',
+          items: { type: 'object' },
+        },
+      },
+    },
+  },
+  {
+    name: 'express_generate_import_text',
+    description:
+      'สร้างข้อความชุดข้อมูลนำเข้าโปรแกรมบัญชี Express (ส่วนหัวและรายการ GLJRNL + ISVAT) พร้อมนำไปบันทึกหรือส่งต่อให้ Local Express Bridge',
+    inputSchema: {
+      type: 'object',
+      required: ['receipts'],
+      properties: {
+        receipts: {
+          type: 'array',
+          items: { type: 'object' },
+        },
+        mappings: {
+          type: 'array',
+          items: { type: 'object' },
+        },
+        format: {
+          type: 'string',
+          enum: ['express_csv', 'gljrnl_txt'],
+          description: 'รูปแบบไฟล์ส่งออก',
+        },
+      },
+    },
+  },
+  {
+    name: 'express_generate_mcp_bridge_package',
+    description:
+      'สร้างโครงสร้างการตั้งค่า mcp_config.json สำหรับเชื่อมต่อ Claude Desktop / Cursor / MCP Client เข้ากับ UiAccBot Cloud MCP และ Local Windows Express Bridge',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        expressDataDir: {
+          type: 'string',
+          description: 'โฟลเดอร์เก็บข้อมูล .DBF ของโปรแกรม Express บน Windows เช่น C:\\ExpressI\\DATA',
+        },
+        cloudEndpointUrl: {
+          type: 'string',
+          description: 'URL ของ UiAccBot Cloud MCP เช่น https://your-app/api/mcp',
+        },
+      },
+    },
+  },
+];
+
+function executeMcpTool(name: string, args: Record<string, unknown>) {
+  switch (name) {
+    case 'express_get_chart_of_accounts': {
+      const groupFilter = typeof args.groupFilter === 'string' ? args.groupFilter : 'ALL';
+      const filtered =
+        groupFilter === 'ALL'
+          ? EXPRESS_STANDARD_COA
+          : EXPRESS_STANDARD_COA.filter((a) => a.accountGroup === groupFilter);
+      return {
+        software: 'Express Accounting (V1.0 / V1.5)',
+        count: filtered.length,
+        accounts: filtered,
+      };
+    }
+
+    case 'express_build_journal_vouchers': {
+      const receipts = Array.isArray(args.receipts) ? (args.receipts as IncomingReceiptArg[]) : [];
+      const mappings = Array.isArray(args.mappings) ? (args.mappings as IncomingMappingArg[]) : [];
+      if (receipts.length === 0) {
+        throw new Error('กรุณาส่งรายการ receipts อย่างน้อย 1 รายการ');
+      }
+      const vouchers = buildVouchersFromToolArgs(receipts, mappings);
+      const totalDebit = round2(vouchers.reduce((s, v) => s + v.totalDebit, 0));
+      const totalCredit = round2(vouchers.reduce((s, v) => s + v.totalCredit, 0));
+      return {
+        voucherCount: vouchers.length,
+        totalDebit,
+        totalCredit,
+        allBalanced: vouchers.every((v) => v.isBalanced),
+        vouchers,
+      };
+    }
+
+    case 'express_validate_dbf_batch': {
+      const receipts = Array.isArray(args.receipts) ? (args.receipts as IncomingReceiptArg[]) : [];
+      const mappings = Array.isArray(args.mappings) ? (args.mappings as IncomingMappingArg[]) : [];
+      const vouchers = buildVouchersFromToolArgs(receipts, mappings);
+      const issues: Array<{ voucherNo: string; severity: 'error' | 'warning'; message: string }> = [];
+
+      for (const v of vouchers) {
+        if (!v.isBalanced) {
+          issues.push({
+            voucherNo: v.voucherNo,
+            severity: 'error',
+            message: `ยอดเดบิต (${v.totalDebit}) ไม่เท่ากับเครดิต (${v.totalCredit})`,
+          });
+        }
+        if (v.hasPurchaseVat && v.vendorTaxId.length !== 13) {
+          issues.push({
+            voucherNo: v.voucherNo,
+            severity: 'warning',
+            message: `มีภาษีซื้อ ${v.vatAmount.toFixed(2)} บาท แต่เลขผู้เสียภาษีผู้ขาย (${v.vendorTaxId || 'ว่าง'}) ไม่ครบ 13 หลักสำหรับ ISVAT.DBF`,
+          });
+        }
+        if (!v.receiptNumber) {
+          issues.push({
+            voucherNo: v.voucherNo,
+            severity: 'warning',
+            message: 'ไม่มีเลขที่เอกสารใบเสร็จ/ใบกำกับภาษี',
+          });
+        }
+      }
+
+      return {
+        checkedCount: vouchers.length,
+        readyCount: vouchers.filter((v) => v.isBalanced).length,
+        errorCount: issues.filter((i) => i.severity === 'error').length,
+        warningCount: issues.filter((i) => i.severity === 'warning').length,
+        issues,
+      };
+    }
+
+    case 'express_generate_import_text': {
+      const receipts = Array.isArray(args.receipts) ? (args.receipts as IncomingReceiptArg[]) : [];
+      const mappings = Array.isArray(args.mappings) ? (args.mappings as IncomingMappingArg[]) : [];
+      const format = args.format === 'gljrnl_txt' ? 'gljrnl_txt' : 'express_csv';
+      const vouchers = buildVouchersFromToolArgs(receipts, mappings);
+
+      if (format === 'express_csv') {
+        const header = 'VOUCHER,VOUDAT,DOCTYP,SEQ,ACCNUM,ACCNAM,DEPCOD,DESCRIP,DEBIT,CREDIT,VENDOR,TAXID';
+        const rows: string[] = [header];
+        for (const v of vouchers) {
+          for (const l of v.lines) {
+            const csvCells = [
+              v.voucherNo,
+              v.docDate,
+              v.docType,
+              String(l.seq),
+              l.accountCode,
+              l.accountName,
+              v.departmentCode,
+              l.description,
+              l.debit.toFixed(2),
+              l.credit.toFixed(2),
+              v.vendorName,
+              v.vendorTaxId,
+            ].map((cell) => `"${String(cell).replace(/"/g, '""')}"`);
+            rows.push(csvCells.join(','));
+          }
+        }
+        return {
+          format,
+          voucherCount: vouchers.length,
+          lineCount: rows.length - 1,
+          content: rows.join('\r\n'),
+        };
+      }
+
+      const txtLines: string[] = ['#GLJRNL'];
+      for (const v of vouchers) {
+        for (const l of v.lines) {
+          txtLines.push(
+            [
+              v.voucherNo,
+              v.docDate.replace(/-/g, ''),
+              v.departmentCode,
+              l.accountCode,
+              l.description.replace(/\t/g, ' '),
+              l.debit.toFixed(2),
+              l.credit.toFixed(2),
+            ].join('\t')
+          );
+        }
+      }
+      const vatVouchers = vouchers.filter((v) => v.hasPurchaseVat);
+      if (vatVouchers.length > 0) {
+        txtLines.push('#ISVAT');
+        for (const v of vatVouchers) {
+          txtLines.push(
+            [
+              v.docDate.replace(/-/g, '').slice(0, 6),
+              v.docDate.replace(/-/g, ''),
+              v.receiptNumber,
+              v.vendorName.replace(/\t/g, ' '),
+              v.vendorTaxId,
+              v.taxBase.toFixed(2),
+              v.vatAmount.toFixed(2),
+            ].join('\t')
+          );
+        }
+      }
+      return {
+        format,
+        voucherCount: vouchers.length,
+        vatRecordCount: vatVouchers.length,
+        content: txtLines.join('\r\n'),
+      };
+    }
+
+    case 'express_generate_mcp_bridge_package': {
+      const expressDataDir = capStr(args.expressDataDir || 'C:\\ExpressI\\DATA', 260);
+      const cloudEndpointUrl = capStr(args.cloudEndpointUrl || 'https://your-uiaccbot-url/api/mcp', 300);
+      return {
+        mcpConfig: {
+          mcpServers: {
+            'uiaccbot-cloud-accounting': {
+              transport: 'streamable-http',
+              url: cloudEndpointUrl,
+              headers: {
+                Authorization: 'Bearer <SET_YOUR_MCP_API_TOKEN>',
+              },
+            },
+            'express-accounting-local-dbf': {
+              command: 'node',
+              args: ['C:\\ExpressMCP\\express-mcp-bridge.mjs', '--stdio'],
+              env: {
+                EXPRESS_DATA_DIR: expressDataDir,
+              },
+            },
+          },
+        },
+      };
+    }
+
+    default:
+      throw new Error(`Unknown MCP tool: ${name}`);
+  }
+}
+
+function setSameOriginCorsIfAllowed(req: Request, res: Response): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+  try {
+    const originUrl = new URL(origin);
+    if (hostHeader && originUrl.host === hostHeader) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-MCP-Token');
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+async function startServer() {
+  const app = express();
+  const port = Number(process.env.PORT) || 3000;
+  const isProd = process.env.NODE_ENV === 'production';
+
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '2mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      status: 'ok',
+      service: 'uiaccbot-express-mcp',
+      mcpEndpoint: '/api/mcp',
+      authConfigured: Boolean((process.env.MCP_API_TOKEN || '').trim().length >= 8 || FIREBASE_PROJECT_ID),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.options('/api/mcp', (req: Request, res: Response) => {
+    const allowed = setSameOriginCorsIfAllowed(req, res);
+    if (!allowed) {
+      res.status(403).json({ error: 'Cross-origin MCP access denied' });
+      return;
+    }
+    res.status(204).end();
+  });
+
+  app.get('/api/mcp', async (req: Request, res: Response) => {
+    if (!setSameOriginCorsIfAllowed(req, res)) {
+      res.status(403).json({ error: 'Cross-origin MCP access denied' });
+      return;
+    }
+    const principal = await authenticateMcpRequest(req);
+    if (!principal) {
+      res.status(401).json({
+        error: 'Unauthorized: valid MCP_API_TOKEN or verified Firebase ID Token required',
+      });
+      return;
+    }
+    res.json({
+      name: 'uiaccbot-express-mcp',
+      version: '1.0.0',
+      protocol: 'MCP JSON-RPC 2.0 over HTTP',
+      protocolVersion: '2024-11-05',
+      authenticatedAs: principal.mode,
+      toolsCount: MCP_TOOLS.length,
+      resourcesCount: 2,
+    });
+  });
+
+  app.post('/api/mcp', async (req: Request, res: Response) => {
+    if (!setSameOriginCorsIfAllowed(req, res)) {
+      res.status(403).json({ error: 'Cross-origin MCP access denied' });
+      return;
+    }
+
+    const principal = await authenticateMcpRequest(req);
+    if (!principal) {
+      res.status(401).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: -32001,
+          message: 'Unauthorized: valid MCP_API_TOKEN or verified Firebase ID Token required',
+        },
+      });
+      return;
+    }
+
+    const body = req.body as {
+      jsonrpc?: string;
+      id?: string | number | null;
+      method?: string;
+      params?: Record<string, unknown>;
+    };
+
+    if (!body || body.jsonrpc !== '2.0' || typeof body.method !== 'string') {
+      res.status(400).json({
+        jsonrpc: '2.0',
+        id: body?.id ?? null,
+        error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request' },
+      });
+      return;
+    }
+
+    const id = body.id ?? null;
+    const params = body.params && typeof body.params === 'object' ? body.params : {};
+
+    try {
+      switch (body.method) {
+        case 'initialize': {
+          res.json({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              protocolVersion: '2024-11-05',
+              capabilities: {
+                tools: { listChanged: false },
+                resources: { subscribe: false, listChanged: false },
+              },
+              serverInfo: {
+                name: 'uiaccbot-express-mcp',
+                version: '1.0.0',
+              },
+            },
+          });
+          return;
+        }
+
+        case 'notifications/initialized': {
+          res.status(204).end();
+          return;
+        }
+
+        case 'ping': {
+          res.json({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              ok: true,
+              server: 'uiaccbot-express-mcp',
+              authMode: principal.mode,
+              timestamp: new Date().toISOString(),
+            },
+          });
+          return;
+        }
+
+        case 'tools/list': {
+          res.json({
+            jsonrpc: '2.0',
+            id,
+            result: { tools: MCP_TOOLS },
+          });
+          return;
+        }
+
+        case 'tools/call': {
+          const toolName = typeof params.name === 'string' ? params.name : '';
+          const toolArgs =
+            params.arguments && typeof params.arguments === 'object'
+              ? (params.arguments as Record<string, unknown>)
+              : {};
+          if (!toolName) {
+            res.status(400).json({
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32602, message: 'Missing tool name' },
+            });
+            return;
+          }
+          const resultData = executeMcpTool(toolName, toolArgs);
+          res.json({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify(resultData, null, 2),
+                },
+              ],
+              structuredContent: resultData,
+              isError: false,
+            },
+          });
+          return;
+        }
+
+        case 'resources/list': {
+          res.json({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              resources: [
+                {
+                  uri: 'express://schema/dbf-tables',
+                  name: 'Express Accounting .DBF Tables Schema',
+                  description: 'โครงสร้างตาราง GLACC.DBF, GLJRNL.DBF, ISVAT.DBF และ APMAS.DBF',
+                  mimeType: 'application/json',
+                },
+                {
+                  uri: 'express://schema/standard-coa',
+                  name: 'Thai Express Standard Chart of Accounts',
+                  description: 'ผังบัญชีมาตรฐานโปรแกรมบัญชี Express สำหรับระบบค่าใช้จ่าย',
+                  mimeType: 'application/json',
+                },
+              ],
+            },
+          });
+          return;
+        }
+
+        case 'resources/read': {
+          const uri = typeof params.uri === 'string' ? params.uri : '';
+          if (uri === 'express://schema/dbf-tables') {
+            res.json({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                contents: [
+                  {
+                    uri,
+                    mimeType: 'application/json',
+                    text: JSON.stringify(EXPRESS_DBF_SCHEMA_RESOURCE, null, 2),
+                  },
+                ],
+              },
+            });
+            return;
+          }
+          if (uri === 'express://schema/standard-coa') {
+            res.json({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                contents: [
+                  {
+                    uri,
+                    mimeType: 'application/json',
+                    text: JSON.stringify(EXPRESS_STANDARD_COA, null, 2),
+                  },
+                ],
+              },
+            });
+            return;
+          }
+          res.status(404).json({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32002, message: `Resource not found: ${uri}` },
+          });
+          return;
+        }
+
+        default: {
+          res.status(404).json({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32601, message: `Method not found: ${body.method}` },
+          });
+          return;
+        }
+      }
+    } catch (err: any) {
+      res.status(400).json({
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32603,
+          message: err?.message || 'MCP tool execution error',
+        },
+      });
+    }
+  });
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'custom',
+    });
+    app.use(vite.middlewares);
+
+    app.use(async (req: Request, res: Response, next: NextFunction) => {
+      if (req.path.startsWith('/api/')) {
+        next();
+        return;
+      }
+      try {
+        const url = req.originalUrl;
+        const indexHtmlPath = path.join(__dirname, 'index.html');
+        let template = fs.readFileSync(indexHtmlPath, 'utf-8');
+        template = await vite.transformIndexHtml(url, template);
+        res.status(200).set({ 'Content-Type': 'text/html' }).end(template);
+      } catch (err) {
+        vite.ssrFixStacktrace(err as Error);
+        next(err);
+      }
+    });
+  } else {
+    const distDir = path.join(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.path.startsWith('/api/')) {
+        next();
+        return;
+      }
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`UiAccBot + Express MCP server listening on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start UiAccBot server:', err);
+  process.exit(1);
+});

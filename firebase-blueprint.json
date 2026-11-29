@@ -202,12 +202,85 @@
         "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "userEmail": { "type": "string", "maxLength": 200 },
         "action": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "entityType": { "type": "string", "enum": ["receipt", "project", "user", "category", "bankAccount", "statement", "auth"] },
+        "entityType": {
+          "type": "string",
+          "enum": [
+            "receipt",
+            "project",
+            "user",
+            "category",
+            "bankAccount",
+            "statement",
+            "expressMapping",
+            "expressIntegration",
+            "auth"
+          ]
+        },
         "entityId": { "type": "string", "maxLength": 128 },
         "changes": { "type": "string", "maxLength": 1000 },
         "timestamp": { "type": "string", "format": "date-time" }
       },
       "required": ["logId", "userId", "userEmail", "action", "entityType", "entityId", "changes", "timestamp"]
+    },
+    "ExpressAccountMapping": {
+      "title": "ExpressAccountMapping",
+      "description": "Mapping between UiAccBot expense category and Thai Express Accounting GL codes.",
+      "type": "object",
+      "properties": {
+        "categoryId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "categoryName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "expressAccountCode": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "expressAccountName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "expressVatAccountCode": { "type": "string", "maxLength": 40 },
+        "expressWhtAccountCode": { "type": "string", "maxLength": 40 },
+        "expressCreditAccountCode": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "expressDocType": { "type": "string", "enum": ["PV", "PC", "AP", "JV"] },
+        "expressDepartmentCode": { "type": "string", "maxLength": 40 },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "categoryId",
+        "categoryName",
+        "expressAccountCode",
+        "expressAccountName",
+        "expressCreditAccountCode",
+        "expressDocType",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ExpressIntegrationConfig": {
+      "title": "ExpressIntegrationConfig",
+      "description": "Express Accounting software path, version, encoding, and local MCP bridge settings.",
+      "type": "object",
+      "properties": {
+        "configId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "expressVersion": { "type": "string", "enum": ["Express_V1_0", "Express_V1_5"] },
+        "dataDirectory": { "type": "string", "minLength": 1, "maxLength": 260 },
+        "companyCode": { "type": "string", "maxLength": 40 },
+        "localMcpBridgeUrl": { "type": "string", "maxLength": 300 },
+        "defaultVatAccountCode": { "type": "string", "maxLength": 40 },
+        "defaultWhtAccountCode": { "type": "string", "maxLength": 40 },
+        "defaultCashAccountCode": { "type": "string", "maxLength": 40 },
+        "defaultBankAccountCode": { "type": "string", "maxLength": 40 },
+        "defaultApAccountCode": { "type": "string", "maxLength": 40 },
+        "encoding": { "type": "string", "enum": ["TIS-620", "UTF-8"] },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "configId",
+        "expressVersion",
+        "dataDirectory",
+        "encoding",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -242,6 +315,14 @@
     "/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
       "description": "Append-only system audit logs."
+    },
+    "/expressMappings/{categoryId}": {
+      "schema": { "$ref": "#/entities/ExpressAccountMapping" },
+      "description": "Chart of accounts mappings for Express Accounting software."
+    },
+    "/expressIntegrations/{configId}": {
+      "schema": { "$ref": "#/entities/ExpressIntegrationConfig" },
+      "description": "Express Accounting MCP bridge and data folder configuration."
     }
   }
 }

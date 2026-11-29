@@ -185,10 +185,53 @@ export interface AuditLog {
   userId: string;
   userEmail: string;
   action: string;
-  entityType: 'receipt' | 'project' | 'user' | 'category' | 'bankAccount' | 'statement' | 'auth';
+  entityType:
+    | 'receipt'
+    | 'project'
+    | 'user'
+    | 'category'
+    | 'bankAccount'
+    | 'statement'
+    | 'expressMapping'
+    | 'expressIntegration'
+    | 'auth';
   entityId: string;
   changes: string;
   timestamp: string;
+}
+
+export type ExpressDocType = 'PV' | 'PC' | 'AP' | 'JV';
+
+export interface ExpressAccountMapping {
+  categoryId: string;
+  categoryName: string;
+  expressAccountCode: string;
+  expressAccountName: string;
+  expressVatAccountCode: string;
+  expressWhtAccountCode: string;
+  expressCreditAccountCode: string;
+  expressDocType: ExpressDocType;
+  expressDepartmentCode: string;
+  updatedBy?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface ExpressIntegrationConfig {
+  configId: string;
+  expressVersion: 'Express_V1_0' | 'Express_V1_5';
+  dataDirectory: string;
+  companyCode: string;
+  localMcpBridgeUrl: string;
+  defaultVatAccountCode: string;
+  defaultWhtAccountCode: string;
+  defaultCashAccountCode: string;
+  defaultBankAccountCode: string;
+  defaultApAccountCode: string;
+  encoding: 'TIS-620' | 'UTF-8';
+  updatedBy?: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export type DateFilterPreset = 'today' | 'yesterday' | 'this_week' | 'this_month' | 'last_month' | 'all' | 'custom';

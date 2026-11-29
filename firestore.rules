@@ -255,10 +255,61 @@ service cloud.firestore {
         && isValidId(data.userId)
         && data.userEmail is string && data.userEmail.size() <= 200
         && data.action is string && data.action.size() >= 1 && data.action.size() <= 120
-        && data.entityType in ['receipt', 'project', 'user', 'category', 'bankAccount', 'statement', 'auth']
+        && data.entityType in ['receipt', 'project', 'user', 'category', 'bankAccount', 'statement', 'expressMapping', 'expressIntegration', 'auth']
         && data.entityId is string && data.entityId.size() <= 128
         && data.changes is string && data.changes.size() <= 1000
         && data.timestamp is timestamp;
+    }
+
+    function isValidExpressMapping(data) {
+      return data.keys().hasAll([
+          'categoryId', 'categoryName', 'expressAccountCode', 'expressAccountName',
+          'expressCreditAccountCode', 'expressDocType', 'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'categoryId', 'categoryName', 'expressAccountCode', 'expressAccountName',
+          'expressVatAccountCode', 'expressWhtAccountCode', 'expressCreditAccountCode',
+          'expressDocType', 'expressDepartmentCode', 'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.categoryId)
+        && data.categoryName is string && data.categoryName.size() >= 1 && data.categoryName.size() <= 120
+        && data.expressAccountCode is string && data.expressAccountCode.size() >= 1 && data.expressAccountCode.size() <= 40
+        && data.expressAccountName is string && data.expressAccountName.size() >= 1 && data.expressAccountName.size() <= 160
+        && (!('expressVatAccountCode' in data) || (data.expressVatAccountCode is string && data.expressVatAccountCode.size() <= 40))
+        && (!('expressWhtAccountCode' in data) || (data.expressWhtAccountCode is string && data.expressWhtAccountCode.size() <= 40))
+        && data.expressCreditAccountCode is string && data.expressCreditAccountCode.size() >= 1 && data.expressCreditAccountCode.size() <= 40
+        && data.expressDocType in ['PV', 'PC', 'AP', 'JV']
+        && (!('expressDepartmentCode' in data) || (data.expressDepartmentCode is string && data.expressDepartmentCode.size() <= 40))
+        && isValidId(data.updatedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExpressIntegration(data) {
+      return data.keys().hasAll([
+          'configId', 'expressVersion', 'dataDirectory', 'encoding',
+          'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'configId', 'expressVersion', 'dataDirectory', 'companyCode',
+          'localMcpBridgeUrl', 'defaultVatAccountCode', 'defaultWhtAccountCode',
+          'defaultCashAccountCode', 'defaultBankAccountCode', 'defaultApAccountCode',
+          'encoding', 'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.configId)
+        && data.expressVersion in ['Express_V1_0', 'Express_V1_5']
+        && data.dataDirectory is string && data.dataDirectory.size() >= 1 && data.dataDirectory.size() <= 260
+        && (!('companyCode' in data) || (data.companyCode is string && data.companyCode.size() <= 40))
+        && (!('localMcpBridgeUrl' in data) || (data.localMcpBridgeUrl is string && data.localMcpBridgeUrl.size() <= 300))
+        && (!('defaultVatAccountCode' in data) || (data.defaultVatAccountCode is string && data.defaultVatAccountCode.size() <= 40))
+        && (!('defaultWhtAccountCode' in data) || (data.defaultWhtAccountCode is string && data.defaultWhtAccountCode.size() <= 40))
+        && (!('defaultCashAccountCode' in data) || (data.defaultCashAccountCode is string && data.defaultCashAccountCode.size() <= 40))
+        && (!('defaultBankAccountCode' in data) || (data.defaultBankAccountCode is string && data.defaultBankAccountCode.size() <= 40))
+        && (!('defaultApAccountCode' in data) || (data.defaultApAccountCode is string && data.defaultApAccountCode.size() <= 40))
+        && data.encoding in ['TIS-620', 'UTF-8']
+        && isValidId(data.updatedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     // ==================== COLLECTION RULES ====================
@@ -512,6 +563,54 @@ service cloud.firestore {
         && incoming().timestamp == request.time;
 
       allow update, delete: if false;
+    }
+
+    // 9. Express Accounting Chart of Accounts Mappings
+    match /expressMappings/{categoryId} {
+      allow get: if isValidId(categoryId) && (isAdmin() || (isSignedIn() && resource.data.expressAccountCode is string));
+      allow list: if isSignedIn() && (isMasterAdminEmail() || resource.data.expressAccountCode is string);
+
+      allow create: if isValidId(categoryId)
+        && isAdmin()
+        && isValidExpressMapping(incoming())
+        && incoming().categoryId == categoryId
+        && incoming().updatedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(categoryId)
+        && isAdmin()
+        && isValidExpressMapping(incoming())
+        && incoming().categoryId == existing().categoryId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    // 10. Express Accounting MCP Integration Configuration
+    match /expressIntegrations/{configId} {
+      allow get: if isValidId(configId) && isAdmin();
+      allow list: if isSignedIn() && (isMasterAdminEmail() || resource.data.updatedBy == request.auth.uid);
+
+      allow create: if isValidId(configId)
+        && isAdmin()
+        && isValidExpressIntegration(incoming())
+        && incoming().configId == configId
+        && incoming().updatedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(configId)
+        && isAdmin()
+        && isValidExpressIntegration(incoming())
+        && incoming().configId == existing().configId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(configId) && isAdmin();
     }
   }
 }

@@ -25,6 +25,7 @@ const TAB_TITLES: Record<string, string> = {
   assets: 'สินทรัพย์หมุนเวียนและ Statement',
   projects: 'โครงการและงบประมาณ',
   reports: 'รายงานสรุปและส่งออก',
+  express_mcp: 'เชื่อมต่อ MCP และโปรแกรมบัญชี Express',
   users: 'ผู้ใช้งานและสิทธิ์',
   categories: 'หมวดหมู่ค่าใช้จ่าย',
   settings: 'ตั้งค่าระบบและประวัติการใช้งาน',

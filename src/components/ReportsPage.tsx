@@ -1,9 +1,22 @@
 import React, { useState, useMemo } from 'react';
 import { useData } from '../context/DataContext';
-import { useAuth } from '../context/AuthContext';
 import { filterReceipts } from '../utils/filterHelper';
 import { formatCurrency, formatThaiDate } from '../utils/formatters';
-import { exportReceiptsToExcel, exportReceiptsToCSV, exportReceiptsToPDF } from '../utils/exportUtils';
+import {
+  exportReceiptsToExcel,
+  exportReceiptsToCSV,
+  exportReceiptsToPDF,
+  exportExpressBatchTxt,
+  exportExpressVatCSV,
+  ExportFormatMode,
+} from '../utils/exportUtils';
+import {
+  DEFAULT_EXPRESS_CONFIG,
+  buildDefaultExpressMapping,
+  buildExpressVouchers,
+  validateExpressVouchers,
+} from '../utils/expressAccounting';
+import { ExpressAccountMapping } from '../types';
 import {
   FileSpreadsheet,
   Download,
@@ -12,28 +25,67 @@ import {
   FolderKanban,
   Tags,
   Users,
-  CheckCircle2,
-  Table,
-  UserCheck,
-  TrendingUp,
   Search,
   Package,
+  BookOpenCheck,
+  AlertTriangle,
+  CheckCircle2,
+  Loader2,
 } from 'lucide-react';
 
 export const ReportsPage: React.FC = () => {
-  const { receipts, projectsMap, categoriesMap, usersMap, users, filters, projects, categories } = useData();
-  const { isAdmin } = useAuth();
+  const {
+    receipts,
+    projectsMap,
+    categoriesMap,
+    users,
+    filters,
+    projects,
+    expressMappingsMap,
+    expressConfig,
+  } = useData();
 
-  // Active report tab (1 to 7)
+  // Active report tab (1 to 8)
   const [reportType, setReportType] = useState<
-    'daily' | 'monthly' | 'project' | 'category' | 'uploader' | 'budget' | 'items'
+    'daily' | 'monthly' | 'project' | 'category' | 'uploader' | 'budget' | 'items' | 'express'
   >('daily');
   const [itemSearchTerm, setItemSearchTerm] = useState<string>('');
+  const [exportMode, setExportMode] = useState<ExportFormatMode>('express_accounting');
+  const [exportEncoding, setExportEncoding] = useState<'TIS-620' | 'UTF-8'>(
+    expressConfig?.encoding || 'TIS-620'
+  );
+  const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
 
   // Filtered receipts based on current filter state
   const scopedReceipts = useMemo(() => {
     return filterReceipts(receipts, filters);
   }, [receipts, filters]);
+
+  const effectiveExpressConfig = expressConfig || DEFAULT_EXPRESS_CONFIG;
+
+  const resolvedExpressMappings = useMemo(() => {
+    const out: Record<string, ExpressAccountMapping> = { ...expressMappingsMap };
+    Object.values(categoriesMap).forEach((cat) => {
+      if (!out[cat.categoryId]) {
+        out[cat.categoryId] = buildDefaultExpressMapping(cat, effectiveExpressConfig);
+      }
+    });
+    return out;
+  }, [expressMappingsMap, categoriesMap, effectiveExpressConfig]);
+
+  const expressVouchers = useMemo(
+    () =>
+      buildExpressVouchers(
+        scopedReceipts,
+        resolvedExpressMappings,
+        projectsMap,
+        categoriesMap,
+        effectiveExpressConfig
+      ),
+    [scopedReceipts, resolvedExpressMappings, projectsMap, categoriesMap, effectiveExpressConfig]
+  );
+
+  const expressIssues = useMemo(() => validateExpressVouchers(expressVouchers), [expressVouchers]);
 
   // สรุปยอดการคีย์ข้อมูลของแต่ละ User ทั้งหมด
   const userEntrySummaries = useMemo(() => {
@@ -328,71 +380,165 @@ export const ReportsPage: React.FC = () => {
       ? 'รายงานสรุปยอดการคีย์ข้อมูลของแต่ละ User (Data Entry by User Report)'
       : reportType === 'budget'
       ? 'รายงานยอดสรุปงบที่ได้คีย์ข้อมูลเข้าไปแล้วทั้งหมดตามลูกค้าหรือหน่วยงาน'
+      : reportType === 'express'
+      ? 'รายงานคู่บัญชีและใบสำคัญส่งออกโปรแกรมบัญชี Express (GLJRNL / ISVAT)'
       : 'รายงานรายละเอียดสินค้าและบริการรายบรรทัด (Line Items Report)';
 
+  const buildExportPayload = () => ({
+    receipts: scopedReceipts,
+    projectsMap,
+    categoriesMap,
+    expressMappingsMap: resolvedExpressMappings,
+    expressConfig: effectiveExpressConfig,
+    title: reportTitle,
+    mode: exportMode,
+    encoding: exportEncoding,
+  });
+
   const handleExportExcel = () => {
-    exportReceiptsToExcel({
-      receipts: scopedReceipts,
-      projectsMap,
-      categoriesMap,
-      title: reportTitle,
-    });
+    exportReceiptsToExcel(buildExportPayload());
   };
 
   const handleExportCSV = () => {
-    exportReceiptsToCSV({
-      receipts: scopedReceipts,
-      projectsMap,
-      categoriesMap,
-      title: reportTitle,
-    });
+    exportReceiptsToCSV(buildExportPayload());
   };
 
-  const handleExportPDF = () => {
-    exportReceiptsToPDF({
-      receipts: scopedReceipts,
-      projectsMap,
-      categoriesMap,
-      title: reportTitle,
-    });
+  const handleExportVatCSV = () => {
+    exportExpressVatCSV(buildExportPayload());
+  };
+
+  const handleExportExpressTxt = () => {
+    exportExpressBatchTxt(buildExportPayload());
+  };
+
+  const handleExportPDF = async () => {
+    setIsExportingPdf(true);
+    try {
+      await exportReceiptsToPDF(buildExportPayload());
+    } finally {
+      setIsExportingPdf(false);
+    }
   };
 
   return (
     <div className="space-y-5">
-      {/* Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-        <div>
-          <h1 className="font-display text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
-            รายงานสรุปและส่งออกบัญชี
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-500 mt-1">
-            สรุปข้อมูลค่าใช้จ่ายและส่งออกเป็นไฟล์ Excel (.xlsx), CSV หรือ PDF สำหรับงานบัญชี
-          </p>
+      {/* Page Header & Express Export Controls */}
+      <div className="bg-white border border-slate-200/80 rounded-xl p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div>
+            <h1 className="font-display text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
+              รายงานสรุปและส่งออกบัญชี
+            </h1>
+            <p className="text-xs sm:text-sm text-slate-500 mt-1">
+              สรุปค่าใช้จ่ายและส่งออกเป็น Excel (.xlsx), CSV, TXT และ PDF ในรูปแบบที่พร้อมเชื่อมเข้าโปรแกรมบัญชี Express
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <select
+              value={exportMode}
+              onChange={(e) => setExportMode(e.target.value as ExportFormatMode)}
+              aria-label="เลือกรูปแบบไฟล์ CSV"
+              className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 focus:outline-none focus:border-teal-600"
+            >
+              <option value="express_accounting">รูปแบบ Express (GLJRNL คู่บัญชี)</option>
+              <option value="standard_report">รูปแบบรายงานใบเสร็จทั่วไป</option>
+            </select>
+
+            <select
+              value={exportEncoding}
+              onChange={(e) => setExportEncoding(e.target.value as 'TIS-620' | 'UTF-8')}
+              aria-label="รหัสอักขระ CSV/TXT"
+              className="px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono font-semibold text-slate-700 focus:outline-none focus:border-teal-600"
+            >
+              <option value="TIS-620">TIS-620 (Express)</option>
+              <option value="UTF-8">UTF-8 (Excel)</option>
+            </select>
+          </div>
         </div>
 
-        {/* Export Buttons */}
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            onClick={handleExportExcel}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#0F766E] hover:bg-[#0D645D] text-white rounded-lg text-xs font-semibold cursor-pointer transition-colors"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Excel (.xlsx)</span>
-          </button>
-          <button
-            onClick={handleExportCSV}
-            className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer transition-colors"
-          >
-            <Download className="w-3.5 h-3.5 text-slate-500" />
-            <span>CSV</span>
-          </button>
-          <button
-            onClick={handleExportPDF}
-            className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#0F172A] hover:bg-slate-800 text-white rounded-lg text-xs font-semibold cursor-pointer transition-colors"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>PDF</span>
-          </button>
+        {/* Express Readiness & Export Buttons */}
+        <div className="pt-3 border-t border-slate-100 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+            <span className="inline-flex items-center gap-1.5 font-medium text-teal-800">
+              <CheckCircle2 className="w-4 h-4 text-teal-600" />
+              พร้อมส่งออก Express {expressVouchers.length} ใบสำคัญ ({effectiveExpressConfig.expressVersion})
+            </span>
+            <span className="text-slate-300">|</span>
+            <span className="font-mono tabular-nums">
+              Dr./Cr. รวม {formatCurrency(expressVouchers.reduce((s, v) => s + v.totalDebit, 0))}
+            </span>
+            <span className="text-slate-300">|</span>
+            <span className="font-mono tabular-nums">
+              ภาษีซื้อ ISVAT {expressVouchers.filter((v) => v.hasPurchaseVat).length} ฉบับ
+            </span>
+            {expressIssues.length > 0 && (
+              <>
+                <span className="text-slate-300">|</span>
+                <button
+                  onClick={() => setReportType('express')}
+                  className="inline-flex items-center gap-1 text-amber-700 hover:underline font-semibold cursor-pointer"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>{expressIssues.length} ข้อสังเกตก่อนนำเข้า</span>
+                </button>
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              onClick={handleExportExcel}
+              disabled={scopedReceipts.length === 0}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#0F766E] hover:bg-[#0D645D] disabled:opacity-50 text-white rounded-lg text-xs font-semibold cursor-pointer transition-colors"
+              title="ส่งออก Excel (.xlsx) รวมชีต GLJRNL, ISVAT, APMAS, GLACC และใบเสร็จ"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Excel (.xlsx) + Express</span>
+            </button>
+
+            <button
+              onClick={handleExportCSV}
+              disabled={scopedReceipts.length === 0}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-50 disabled:opacity-50 border border-slate-200 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer transition-colors"
+            >
+              <Download className="w-3.5 h-3.5 text-slate-500" />
+              <span>CSV ({exportMode === 'express_accounting' ? 'GLJRNL' : 'รายงาน'})</span>
+            </button>
+
+            <button
+              onClick={handleExportVatCSV}
+              disabled={expressVouchers.filter((v) => v.hasPurchaseVat).length === 0}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-50 disabled:opacity-50 border border-slate-200 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer transition-colors"
+              title="ส่งออก CSV เฉพาะแฟ้มภาษีซื้อ (ISVAT.DBF)"
+            >
+              <Download className="w-3.5 h-3.5 text-teal-700" />
+              <span>CSV ภาษีซื้อ (ISVAT)</span>
+            </button>
+
+            <button
+              onClick={handleExportExpressTxt}
+              disabled={scopedReceipts.length === 0}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-50 disabled:opacity-50 border border-slate-200 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer transition-colors"
+              title="ส่งออกชุดนำเข้า Express (.TXT) รวม #GLJRNL, #ISVAT, #APMAS"
+            >
+              <FileText className="w-3.5 h-3.5 text-teal-700" />
+              <span>TXT (Express Batch)</span>
+            </button>
+
+            <button
+              onClick={handleExportPDF}
+              disabled={scopedReceipts.length === 0 || isExportingPdf}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#0F172A] hover:bg-slate-800 disabled:opacity-50 text-white rounded-lg text-xs font-semibold cursor-pointer transition-colors"
+            >
+              {isExportingPdf ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-400" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>{isExportingPdf ? 'กำลังสร้าง PDF...' : 'PDF (ใบสำคัญ Express)'}</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -501,6 +647,7 @@ export const ReportsPage: React.FC = () => {
           { id: 'uploader', label: '5. ยอดคีย์รายบุคคล', icon: Users },
           { id: 'budget', label: '6. สรุปงบลูกค้า/หน่วยงาน', icon: FileSpreadsheet },
           { id: 'items', label: '7. รายการสินค้า (Line Items)', icon: Package },
+          { id: 'express', label: '8. คู่บัญชี Express (GLJRNL)', icon: BookOpenCheck },
         ].map((tab) => {
           const Icon = tab.icon;
           const active = reportType === tab.id;
@@ -902,6 +1049,102 @@ export const ReportsPage: React.FC = () => {
                           {formatCurrency(filteredLineItems.reduce((s, it) => s + (it.amount || 0), 0))}
                         </td>
                         <td colSpan={6}></td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {reportType === 'express' && (
+            <div className="space-y-4 p-4">
+              {expressIssues.length > 0 && (
+                <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 space-y-1">
+                  <div className="font-semibold flex items-center gap-1.5 text-amber-950">
+                    <AlertTriangle className="w-4 h-4 text-amber-600" />
+                    <span>ข้อสังเกตก่อนนำเข้าโปรแกรมบัญชี Express ({expressIssues.length} รายการ)</span>
+                  </div>
+                  <ul className="list-disc pl-5 space-y-0.5">
+                    {expressIssues.slice(0, 8).map((iss, idx) => (
+                      <li key={idx}>
+                        <span className="font-mono font-semibold">{iss.voucherNo}</span> ({iss.receiptNumber}):{' '}
+                        {iss.message}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {expressVouchers.length === 0 ? (
+                <div className="py-12 text-center text-slate-400 text-xs">
+                  ยังไม่มีข้อมูลใบเสร็จสำหรับสร้างคู่บัญชี Express ตามตัวกรองที่เลือก
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200 text-[11px]">
+                      <tr>
+                        <th className="py-2.5 px-3">VOUCHER / วันที่</th>
+                        <th className="py-2.5 px-3">ผู้จำหน่าย / TAX ID</th>
+                        <th className="py-2.5 px-3">ACCNUM (รหัสผัง Express)</th>
+                        <th className="py-2.5 px-3">ชื่อบัญชี &amp; DESCRIP</th>
+                        <th className="py-2.5 px-3">DEPCOD</th>
+                        <th className="py-2.5 px-3 text-right">DEBIT (Dr.)</th>
+                        <th className="py-2.5 px-3 text-right">CREDIT (Cr.)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {expressVouchers.map((v) => (
+                        <React.Fragment key={v.voucherNo}>
+                          {v.lines.map((l, idx) => (
+                            <tr key={`${v.voucherNo}-${l.seq}`} className={idx === 0 ? 'bg-white' : 'bg-slate-50/40'}>
+                              {idx === 0 ? (
+                                <td rowSpan={v.lines.length} className="py-2.5 px-3 align-top border-r border-slate-100 whitespace-nowrap">
+                                  <div className="font-mono font-bold text-slate-900">{v.voucherNo}</div>
+                                  <div className="font-mono text-[11px] text-slate-500">{v.docDate}</div>
+                                  <div className="text-[10px] text-teal-700 font-mono">Doc: {v.docType}</div>
+                                </td>
+                              ) : null}
+                              {idx === 0 ? (
+                                <td rowSpan={v.lines.length} className="py-2.5 px-3 align-top border-r border-slate-100 max-w-[200px]">
+                                  <div className="font-semibold text-slate-900 truncate">{v.vendorName}</div>
+                                  <div className="font-mono text-[11px] text-slate-500">Ref: {v.receiptNumber}</div>
+                                  {v.vendorTaxId && (
+                                    <div className="font-mono text-[11px] text-slate-500">TAX: {v.vendorTaxId}</div>
+                                  )}
+                                </td>
+                              ) : null}
+                              <td className="py-2 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                                {l.accountCode}
+                              </td>
+                              <td className="py-2 px-3">
+                                <span className="font-medium text-slate-900">{l.accountName}</span>
+                                <span className="block text-[11px] text-slate-500">{l.description}</span>
+                              </td>
+                              <td className="py-2 px-3 font-mono text-slate-600">{v.departmentCode}</td>
+                              <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap">
+                                {l.debit > 0 ? formatCurrency(l.debit, false) : '-'}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap">
+                                {l.credit > 0 ? formatCurrency(l.credit, false) : '-'}
+                              </td>
+                            </tr>
+                          ))}
+                        </React.Fragment>
+                      ))}
+                    </tbody>
+                    <tfoot className="bg-slate-50 border-t-2 border-slate-200 font-mono tabular-nums text-xs">
+                      <tr>
+                        <td colSpan={5} className="py-3 px-3 font-sans font-bold text-slate-900">
+                          รวมทั้งหมด {expressVouchers.length} ใบสำคัญ (สมดุล Dr. = Cr.)
+                        </td>
+                        <td className="py-3 px-3 text-right font-bold text-teal-800">
+                          {formatCurrency(expressVouchers.reduce((s, v) => s + v.totalDebit, 0))}
+                        </td>
+                        <td className="py-3 px-3 text-right font-bold text-teal-800">
+                          {formatCurrency(expressVouchers.reduce((s, v) => s + v.totalCredit, 0))}
+                        </td>
                       </tr>
                     </tfoot>
                   </table>
