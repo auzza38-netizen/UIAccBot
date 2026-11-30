@@ -181,7 +181,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
   const [needsReview, setNeedsReview] = useState<boolean>(false);
   const [reviewReasons, setReviewReasons] = useState<string[]>([]);
   const [ocrNotes, setOcrNotes] = useState<string>('');
-  const [modelUsed, setModelUsed] = useState<string>('ui-template-mock-ocr');
+  const [modelUsed, setModelUsed] = useState<string>('gemini-4-hydrogen');
   const [fallbackTriggered, setFallbackTriggered] = useState<boolean>(false);
   const [executionTimeMs, setExecutionTimeMs] = useState<number | null>(null);
 
@@ -1007,7 +1007,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                 )}
               </h2>
               <p className="text-[11px] text-slate-500 mt-0.5">
-                โหมด AI Assisted OCR Simulator · สกัดข้อมูลและรองรับ Multi-Page PDF
+                ระบบ Gemini Vision OCR · อ่านข้อมูลจริงจากภาพและ Multi-Page PDF
               </p>
             </div>
           </div>

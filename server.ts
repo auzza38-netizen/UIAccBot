@@ -1268,6 +1268,7 @@ async function startServer() {
       service: 'uiaccbot-express-mcp',
       mcpEndpoint: '/api/mcp',
       authConfigured: Boolean((process.env.MCP_API_TOKEN || '').trim().length >= 8 || FIREBASE_PROJECT_ID),
+      ocrConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
       timestamp: new Date().toISOString(),
     });
   });
