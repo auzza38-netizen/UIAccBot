@@ -1,19 +1,26 @@
 import { Receipt, DashboardFilters } from '../types';
 
+function toLocalIsoDate(d: Date): string {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export function filterReceipts(receipts: Receipt[], filters: DashboardFilters): Receipt[] {
   const now = new Date();
-  const todayStr = now.toISOString().slice(0, 10);
+  const todayStr = toLocalIsoDate(now);
 
   // Compute yesterday
   const yesterday = new Date(now);
   yesterday.setDate(yesterday.getDate() - 1);
-  const yesterdayStr = yesterday.toISOString().slice(0, 10);
+  const yesterdayStr = toLocalIsoDate(yesterday);
 
   // Compute this week (starting Monday)
   const dayOfWeek = now.getDay() || 7; // 1 (Mon) to 7 (Sun)
   const monday = new Date(now);
   monday.setDate(monday.getDate() - dayOfWeek + 1);
-  const mondayStr = monday.toISOString().slice(0, 10);
+  const mondayStr = toLocalIsoDate(monday);
 
   // Compute this month
   const thisMonthPrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
@@ -25,7 +32,8 @@ export function filterReceipts(receipts: Receipt[], filters: DashboardFilters): 
   return receipts.filter((r) => {
     if (r.isDeleted) return false;
 
-    const targetDate = filters.groupByDate === 'uploadDate' ? r.uploadDate : r.documentDate;
+    const rawDate = filters.groupByDate === 'uploadDate' ? r.uploadDate : r.documentDate;
+    const targetDate = typeof rawDate === 'string' ? rawDate.trim().slice(0, 10) : '';
 
     // 1. Date Preset Filter
     if (filters.datePreset === 'today') {
@@ -39,8 +47,8 @@ export function filterReceipts(receipts: Receipt[], filters: DashboardFilters): 
     } else if (filters.datePreset === 'last_month') {
       if (!targetDate || !targetDate.startsWith(lastMonthPrefix)) return false;
     } else if (filters.datePreset === 'custom') {
-      if (filters.startDate && targetDate < filters.startDate) return false;
-      if (filters.endDate && targetDate > filters.endDate) return false;
+      if (filters.startDate && (!targetDate || targetDate < filters.startDate)) return false;
+      if (filters.endDate && (!targetDate || targetDate > filters.endDate)) return false;
     }
 
     // 2. Project Filter

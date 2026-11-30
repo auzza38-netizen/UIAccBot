@@ -121,6 +121,42 @@ export const FilterBar: React.FC = () => {
         </div>
       </div>
 
+      {/* Inline Date Basis Notice when a date range filter is active */}
+      {filters.datePreset !== 'all' && (
+        <div className="mt-2.5 pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-slate-500">
+            กำลังกรองข้อมูลตาม{' '}
+            <strong className="text-slate-800">
+              {filters.groupByDate === 'uploadDate' ? 'วันที่บันทึกเข้าระบบ' : 'วันที่ที่ระบุบนใบเสร็จ'}
+            </strong>
+          </span>
+          <div className="flex items-center gap-1 bg-slate-100/80 rounded-lg p-0.5">
+            <button
+              type="button"
+              onClick={() => setFilters((prev) => ({ ...prev, groupByDate: 'documentDate' }))}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                filters.groupByDate === 'documentDate'
+                  ? 'bg-white text-slate-900 font-semibold shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              วันในบิล
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilters((prev) => ({ ...prev, groupByDate: 'uploadDate' }))}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                filters.groupByDate === 'uploadDate'
+                  ? 'bg-white text-slate-900 font-semibold shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              วันบันทึก
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Custom Date Pickers if 'custom' is active */}
       {filters.datePreset === 'custom' && (
         <div className="mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-center gap-3 text-xs">

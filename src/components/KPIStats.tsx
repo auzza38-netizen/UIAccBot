@@ -1,7 +1,7 @@
 import React from 'react';
 import { Receipt, Project } from '../types';
 import { useData } from '../context/DataContext';
-import { formatCurrency } from '../utils/formatters';
+import { formatCurrency, getBangkokTodayISO } from '../utils/formatters';
 import { ArrowUpRight, ArrowDownLeft } from 'lucide-react';
 
 interface KPIStatsProps {
@@ -12,7 +12,7 @@ interface KPIStatsProps {
 
 export const KPIStats: React.FC<KPIStatsProps> = ({ receipts, allReceipts, projects }) => {
   const { bankAccounts, statementRecords } = useData();
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = getBangkokTodayISO();
 
   // 1. Total expenses in current scope
   const totalAmount = receipts.reduce((sum, r) => sum + (r.grandTotal || 0), 0);

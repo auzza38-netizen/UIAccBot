@@ -21,6 +21,7 @@ import {
 } from '../firebase';
 import { useAuth, getInviteDocId } from './AuthContext';
 import { isMasterAdminEmail } from '../services/dbService';
+import { getBangkokTodayISO } from '../utils/formatters';
 import {
   Project,
   Receipt,
@@ -1259,8 +1260,8 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
             uploadedBy: currentUser.uid,
             uploadedByEmail: capString(currentUser.email, 200),
             documentType: receiptData.documentType || 'receipt',
-            documentDate: capString(receiptData.documentDate || now.slice(0, 10), 20),
-            uploadDate: capString(receiptData.uploadDate || now.slice(0, 10), 20),
+            documentDate: capString(receiptData.documentDate || getBangkokTodayISO(), 20),
+            uploadDate: capString(receiptData.uploadDate || getBangkokTodayISO(), 20),
             receiptNumber: capString(receiptData.receiptNumber || '', 100),
             vendorName: capString(receiptData.vendorName || '', 200),
             vendorTaxId: capString(receiptData.vendorTaxId || '', 40),

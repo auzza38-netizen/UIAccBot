@@ -601,9 +601,53 @@ export const ReceiptsTable: React.FC<ReceiptsTableProps> = ({
                 <td colSpan={11} className="py-14 text-center text-slate-400">
                   <FileText className="w-8 h-8 mx-auto text-slate-300 mb-2" />
                   <p className="font-medium text-slate-600">ไม่พบรายการใบเสร็จตามเงื่อนไขที่เลือก</p>
-                  <p className="text-xs text-slate-400 mt-1">
-                    ลองปรับตัวกรอง หรือคลิก "+ บันทึกใบเสร็จ" เพื่อเพิ่มรายการใหม่
-                  </p>
+                  {allDbReceipts.length > 0 ? (
+                    <div className="mt-2 space-y-2.5">
+                      <p className="text-xs text-slate-500">
+                        มีข้อมูลที่บันทึกไว้แล้วทั้งหมด{' '}
+                        <strong className="text-slate-800 font-mono">{allDbReceipts.length}</strong>{' '}
+                        รายการ แต่ไม่ตรงกับตัวกรองปัจจุบัน
+                        {filters.datePreset === 'today' && filters.groupByDate === 'documentDate'
+                          ? ' (กำลังกรองเฉพาะ "วันในบิล" ที่เป็นวันนี้)'
+                          : ''}
+                      </p>
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSearchTerm('');
+                            setFilters((prev) => ({
+                              ...prev,
+                              datePreset: 'all',
+                              projectId: 'all',
+                              categoryId: 'all',
+                              approvalStatus: 'all',
+                              verificationStatus: 'all',
+                              vendor: '',
+                            }));
+                          }}
+                          className="px-3.5 py-1.5 bg-[#0F766E] hover:bg-[#0D645D] text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                        >
+                          แสดงทั้งหมด ({allDbReceipts.length} รายการ)
+                        </button>
+                        {filters.datePreset === 'today' && filters.groupByDate === 'documentDate' && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setFilters((prev) => ({ ...prev, groupByDate: 'uploadDate' }))
+                            }
+                            className="px-3.5 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                          >
+                            ดูรายการที่บันทึกวันนี้ (ตามวันบันทึก)
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-400 mt-1">
+                      คลิก "+ บันทึกใบเสร็จ" เพื่อเพิ่มรายการใหม่
+                    </p>
+                  )}
                 </td>
               </tr>
             )}

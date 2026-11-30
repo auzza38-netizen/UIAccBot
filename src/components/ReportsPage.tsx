@@ -40,6 +40,8 @@ export const ReportsPage: React.FC = () => {
     categoriesMap,
     users,
     filters,
+    setFilters,
+    resetFilters,
     projects,
     expressMappingsMap,
     expressConfig,
@@ -541,6 +543,44 @@ export const ReportsPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Helpful banner when saved receipts exist but are hidden by active date/category filters */}
+      {scopedReceipts.length === 0 && receipts.filter((r) => !r.isDeleted).length > 0 && (
+        <div className="bg-amber-50/90 border border-amber-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5 text-amber-900">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold">
+                ไม่พบข้อมูลในรายงานตามตัวกรองปัจจุบัน (มีใบเสร็จที่บันทึกไว้ในระบบแล้ว{' '}
+                {receipts.filter((r) => !r.isDeleted).length} รายการ)
+              </p>
+              <p className="text-amber-800/90 mt-0.5">
+                {filters.datePreset === 'today' && filters.groupByDate === 'documentDate'
+                  ? 'ขณะนี้ตัวกรองเลือก "วันนี้" โดยอิงตามวันที่บนใบเสร็จ จึงยังไม่แสดงบิลที่ลงวันที่อื่น'
+                  : 'ตัวกรองวันที่ โครงการ หรือสถานะที่เลือกอยู่อาจไม่ตรงกับรายการที่บันทึกไว้'}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {filters.datePreset === 'today' && filters.groupByDate === 'documentDate' && (
+              <button
+                type="button"
+                onClick={() => setFilters((prev) => ({ ...prev, groupByDate: 'uploadDate' }))}
+                className="px-3 py-1.5 bg-white hover:bg-amber-100/60 border border-amber-300 text-amber-900 font-semibold rounded-lg transition-colors cursor-pointer"
+              >
+                ดูที่บันทึกวันนี้
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="px-3.5 py-1.5 bg-[#0F766E] hover:bg-[#0D645D] text-white font-semibold rounded-lg transition-colors cursor-pointer"
+            >
+              แสดงทั้งหมด ({receipts.filter((r) => !r.isDeleted).length} รายการ)
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* User Data Entry Overview (Clean Divided Financial Grid) */}
       <div className="bg-white border border-slate-200/80 rounded-xl overflow-hidden">
