@@ -875,19 +875,22 @@ async function runGeminiReceiptOcr(params: {
 
   const response = await ai.models.generateContent({
     model: 'gemini-4-hydrogen',
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType: params.mimeType,
-            data: params.base64Data,
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            inlineData: {
+              mimeType: params.mimeType,
+              data: params.base64Data,
+            },
           },
-        },
-        {
-          text: `อ่านข้อมูลใบเสร็จ/ใบกำกับภาษีจากไฟล์ "${params.fileName || 'receipt'}" แล้วส่งกลับเป็น JSON ตาม schema ที่กำหนด โดยตรวจสอบให้ subtotal - discount + vatAmount - withholdingTax สอดคล้องกับ grandTotal`,
-        },
-      ],
-    },
+          {
+            text: `อ่านข้อมูลใบเสร็จ/ใบกำกับภาษีจากไฟล์ "${params.fileName || 'receipt'}" แล้วส่งกลับเป็น JSON ตาม schema ที่กำหนด โดยตรวจสอบให้ subtotal - discount + vatAmount - withholdingTax สอดคล้องกับ grandTotal`,
+          },
+        ],
+      },
+    ],
     config: {
       systemInstruction,
       responseMimeType: 'application/json',
@@ -1097,19 +1100,22 @@ async function runGeminiStatementOcr(params: {
 
   const response = await ai.models.generateContent({
     model: 'gemini-4-hydrogen',
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType: params.mimeType,
-            data: params.base64Data,
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            inlineData: {
+              mimeType: params.mimeType,
+              data: params.base64Data,
+            },
           },
-        },
-        {
-          text: `อ่านรายการเดินบัญชีธนาคาร (Bank Statement) จากไฟล์ "${params.fileName || 'statement'}" เป็น JSON ตาม schema ที่กำหนด`,
-        },
-      ],
-    },
+          {
+            text: `อ่านรายการเดินบัญชีธนาคาร (Bank Statement) จากไฟล์ "${params.fileName || 'statement'}" เป็น JSON ตาม schema ที่กำหนด`,
+          },
+        ],
+      },
+    ],
     config: {
       systemInstruction,
       responseMimeType: 'application/json',

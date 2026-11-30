@@ -238,14 +238,17 @@ export async function runGeminiReceiptOcr({ base64Data, mimeType, fileName, cate
 
   const response = await ai.models.generateContent({
     model: 'gemini-4-hydrogen',
-    contents: {
-      parts: [
-        { inlineData: { mimeType, data: base64Data } },
-        {
-          text: `อ่านข้อมูลใบเสร็จ/ใบกำกับภาษีจากไฟล์ "${fileName || 'receipt'}" แล้วส่งกลับเป็น JSON ตาม schema ที่กำหนด`,
-        },
-      ],
-    },
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { inlineData: { mimeType, data: base64Data } },
+          {
+            text: `อ่านข้อมูลใบเสร็จ/ใบกำกับภาษีจากไฟล์ "${fileName || 'receipt'}" แล้วส่งกลับเป็น JSON ตาม schema ที่กำหนด`,
+          },
+        ],
+      },
+    ],
     config: {
       systemInstruction,
       responseMimeType: 'application/json',
@@ -418,14 +421,17 @@ export async function runGeminiStatementOcr({ base64Data, mimeType, fileName }) 
 
   const response = await ai.models.generateContent({
     model: 'gemini-4-hydrogen',
-    contents: {
-      parts: [
-        { inlineData: { mimeType, data: base64Data } },
-        {
-          text: `อ่านรายการเดินบัญชีธนาคาร (Bank Statement) จากไฟล์ "${fileName || 'statement'}" เป็น JSON ตาม schema ที่กำหนด โดยแปลงวันที่เป็น YYYY-MM-DD`,
-        },
-      ],
-    },
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { inlineData: { mimeType, data: base64Data } },
+          {
+            text: `อ่านรายการเดินบัญชีธนาคาร (Bank Statement) จากไฟล์ "${fileName || 'statement'}" เป็น JSON ตาม schema ที่กำหนด โดยแปลงวันที่เป็น YYYY-MM-DD`,
+          },
+        ],
+      },
+    ],
     config: {
       responseMimeType: 'application/json',
       responseSchema: {
