@@ -2043,65 +2043,89 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
             })
           );
         }
+      } catch (error) {
+        handleFirestoreError(error, isUpdate ? OperationType.UPDATE : OperationType.CREATE, path);
+      }
 
-        if (updateBalance && (statementData.accountId || statementData.accountNumber)) {
-          const accId =
-            statementData.accountId ||
-            'acc_' + (statementData.accountNumber || '').replace(/[^0-9]/g, '');
-          const matchedAcc = bankAccounts.find(
-            (b) =>
-              b.id === accId ||
-              (b.accountNumber &&
-                statementData.accountNumber &&
-                b.accountNumber === statementData.accountNumber)
-          );
+      if (updateBalance && (statementData.accountId || statementData.accountNumber)) {
+        const cleanDigits = (statementData.accountNumber || '').replace(/[^0-9]/g, '');
+        const accId =
+          statementData.accountId ||
+          (cleanDigits ? 'acc_' + cleanDigits : '');
+        const matchedAcc = bankAccounts.find(
+          (b) =>
+            (accId && b.id === accId) ||
+            (b.accountNumber &&
+              statementData.accountNumber &&
+              b.accountNumber.replace(/[^0-9]/g, '') === cleanDigits &&
+              cleanDigits !== '')
+        );
 
-          if (matchedAcc) {
-            await updateDoc(
-              doc(db, 'bankAccounts', matchedAcc.id),
-              sanitizeForFirestore({
-                currentBalance: Number(statementData.closingBalance) || 0,
-                availableBalance: Number(statementData.closingBalance) || 0,
-                lastUpdatedDate: capString(
-                  normalizeDateISO(statementData.statementPeriodEnd) || now.slice(0, 10),
-                  30
-                ),
-                statementCount: (matchedAcc.statementCount || 0) + (isUpdate ? 0 : 1),
-                updatedAt: serverTimestamp(),
-              })
-            );
-          } else if (accId) {
-            await setDoc(
-              doc(db, 'bankAccounts', accId),
-              sanitizeForFirestore({
-                id: accId,
-                accountNumber: capString(statementData.accountNumber || '000-0-00000-0', 60),
-                bankName: capString(statementData.bankName || 'ธนาคารทั่วไป', 120),
-                bankCode: 'KBANK',
-                accountName: capString(
-                  statementData.accountName || `บัญชี ${statementData.bankName || ''}`,
-                  200
-                ),
-                assetType: 'savings',
-                currentBalance: Number(statementData.closingBalance) || 0,
-                availableBalance: Number(statementData.closingBalance) || 0,
-                currency: 'THB',
-                projectId: capString(statementData.projectId || '', 128),
-                projectName: capString(statementData.projectName || '', 200),
-                lastUpdatedDate: capString(
-                  normalizeDateISO(statementData.statementPeriodEnd) || now.slice(0, 10),
-                  30
-                ),
-                statementCount: 1,
-                createdBy: currentUser.uid,
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              })
+        const targetAccId = matchedAcc?.id || accId;
+        if (targetAccId) {
+          const accPath = `bankAccounts/${targetAccId}`;
+          let isUpdatingAcc = Boolean(matchedAcc);
+          try {
+            let existingAccData: Partial<BankAccount> | undefined = matchedAcc;
+            if (!existingAccData) {
+              const liveAccSnap = await getDoc(doc(db, 'bankAccounts', targetAccId));
+              if (liveAccSnap.exists()) {
+                isUpdatingAcc = true;
+                existingAccData = liveAccSnap.data() as Partial<BankAccount>;
+              }
+            }
+
+            if (isUpdatingAcc) {
+              await updateDoc(
+                doc(db, 'bankAccounts', targetAccId),
+                sanitizeForFirestore({
+                  currentBalance: Number(statementData.closingBalance) || 0,
+                  availableBalance: Number(statementData.closingBalance) || 0,
+                  lastUpdatedDate: capString(
+                    normalizeDateISO(statementData.statementPeriodEnd) || now.slice(0, 10),
+                    30
+                  ),
+                  statementCount: (Number(existingAccData?.statementCount) || 0) + (isUpdate ? 0 : 1),
+                  updatedAt: serverTimestamp(),
+                })
+              );
+            } else {
+              await setDoc(
+                doc(db, 'bankAccounts', targetAccId),
+                sanitizeForFirestore({
+                  id: targetAccId,
+                  accountNumber: capString(statementData.accountNumber || '000-0-00000-0', 60),
+                  bankName: capString(statementData.bankName || 'ธนาคารทั่วไป', 120),
+                  bankCode: 'KBANK',
+                  accountName: capString(
+                    statementData.accountName || `บัญชี ${statementData.bankName || ''}`,
+                    200
+                  ),
+                  assetType: 'savings',
+                  currentBalance: Number(statementData.closingBalance) || 0,
+                  availableBalance: Number(statementData.closingBalance) || 0,
+                  currency: 'THB',
+                  projectId: capString(statementData.projectId || '', 128),
+                  projectName: capString(statementData.projectName || '', 200),
+                  lastUpdatedDate: capString(
+                    normalizeDateISO(statementData.statementPeriodEnd) || now.slice(0, 10),
+                    30
+                  ),
+                  statementCount: 1,
+                  createdBy: currentUser.uid,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                })
+              );
+            }
+          } catch (accError) {
+            handleFirestoreError(
+              accError,
+              isUpdatingAcc ? OperationType.UPDATE : OperationType.CREATE,
+              accPath
             );
           }
         }
-      } catch (error) {
-        handleFirestoreError(error, isUpdate ? OperationType.UPDATE : OperationType.CREATE, path);
       }
 
       await appendAuditLog(

@@ -1261,6 +1261,7 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
     let savedCount = 0;
     let totalTxCount = 0;
     let chainedPrevClosing: number | undefined = undefined;
+    const createdAccountsByNumber: Record<string, string> = {};
 
     try {
       for (const item of readyItems) {
@@ -1278,24 +1279,25 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
           );
           if (matched) {
             targetId = matched.id;
+          } else if (cleanExt && createdAccountsByNumber[cleanExt]) {
+            targetId = createdAccountsByNumber[cleanExt];
           } else {
-            try {
-              targetId = await saveBankAccount({
-                accountNumber: extracted.accountNumber || '000-0-00000-0',
-                bankName: extracted.bankName || 'ธนาคารทั่วไป',
-                bankCode: extracted.bankCode || 'OTHER',
-                accountName: extracted.accountName || 'บัญชีเงินฝากจาก Statement',
-                branchName: extracted.branchName || '',
-                assetType: 'savings',
-                currentBalance: extracted.closingBalance,
-                availableBalance: extracted.closingBalance,
-                projectId: stmtProjId,
-                projectName: stmtProjName,
-                lastUpdatedDate: extracted.statementPeriodEnd || new Date().toISOString().slice(0, 10),
-                notes: `สร้างอัตโนมัติจากการนำเข้า Statement โฟลเดอร์ (${item.fileName})`,
-              });
-            } catch (accErr) {
-              console.warn('Auto create account in batch error:', accErr);
+            targetId = await saveBankAccount({
+              accountNumber: extracted.accountNumber || '000-0-00000-0',
+              bankName: extracted.bankName || 'ธนาคารทั่วไป',
+              bankCode: extracted.bankCode || 'OTHER',
+              accountName: extracted.accountName || 'บัญชีเงินฝากจาก Statement',
+              branchName: extracted.branchName || '',
+              assetType: 'savings',
+              currentBalance: extracted.closingBalance,
+              availableBalance: extracted.closingBalance,
+              projectId: stmtProjId,
+              projectName: stmtProjName,
+              lastUpdatedDate: extracted.statementPeriodEnd || new Date().toISOString().slice(0, 10),
+              notes: `สร้างอัตโนมัติจากการนำเข้า Statement โฟลเดอร์ (${item.fileName})`,
+            });
+            if (cleanExt && targetId) {
+              createdAccountsByNumber[cleanExt] = targetId;
             }
           }
         }
