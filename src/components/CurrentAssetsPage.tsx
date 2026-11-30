@@ -618,15 +618,33 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
     }
   };
 
+  const linkedStatementsForAccountToDelete = useMemo(() => {
+    if (!accountToDelete) return [];
+    const cleanTargetNum = (accountToDelete.accountNumber || '').replace(/[^0-9]/g, '');
+    return statementRecords.filter(
+      (s) =>
+        s.accountId === accountToDelete.id ||
+        (cleanTargetNum !== '' &&
+          (s.accountNumber || '').replace(/[^0-9]/g, '') === cleanTargetNum)
+    );
+  }, [accountToDelete, statementRecords]);
+
   const confirmDeleteAccount = async () => {
     if (!accountToDelete) return;
     setIsDeleting(true);
     try {
-      await deleteBankAccount(accountToDelete.id);
+      const deletedId = accountToDelete.id;
+      const { deletedStatementsCount } = await deleteBankAccount(deletedId);
+      if (selectedAccountId === deletedId) {
+        setSelectedAccountId('all');
+      }
       setNotification({
         type: 'success',
         title: 'ลบบัญชีสำเร็จ',
-        message: `ลบบัญชี ${accountToDelete.bankName} เลขที่ ${accountToDelete.accountNumber} เรียบร้อยแล้ว`,
+        message:
+          deletedStatementsCount > 0
+            ? `ลบบัญชี ${accountToDelete.bankName} เลขที่ ${accountToDelete.accountNumber} พร้อม Statement ที่ผูกอยู่ ${deletedStatementsCount} ฉบับเรียบร้อยแล้ว`
+            : `ลบบัญชี ${accountToDelete.bankName} เลขที่ ${accountToDelete.accountNumber} เรียบร้อยแล้ว`,
       });
     } catch (err: any) {
       setNotification({
@@ -3335,7 +3353,7 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
               ({accountToDelete.accountName}) หรือไม่?
             </p>
 
-            <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 space-y-1 mb-6">
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 space-y-1 mb-4">
               <div className="flex justify-between">
                 <span className="text-slate-500">ยอดคงเหลือปัจจุบัน:</span>
                 <span className="font-bold font-mono text-slate-900">{formatCurrency(accountToDelete.currentBalance)}</span>
@@ -3344,7 +3362,21 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
                 <span className="text-slate-500">โครงการ:</span>
                 <span className="font-medium text-slate-900">{accountToDelete.projectName || 'ส่วนกลาง'}</span>
               </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Statement ที่ผูกอยู่:</span>
+                <span className="font-bold text-slate-900">{linkedStatementsForAccountToDelete.length} ฉบับ</span>
+              </div>
             </div>
+
+            {linkedStatementsForAccountToDelete.length > 0 && (
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 mb-6 leading-relaxed">
+                <span className="font-bold">คำเตือน:</span> บัญชีนี้มีไฟล์ Statement ผูกอยู่{' '}
+                <span className="font-bold">{linkedStatementsForAccountToDelete.length} ฉบับ</span>{' '}
+                การลบบัญชีจะลบประวัติ Statement และรายการเดินบัญชีที่ผูกกับบัญชีนี้ออกจากระบบทั้งหมดด้วย
+              </div>
+            )}
+
+            {linkedStatementsForAccountToDelete.length === 0 && <div className="mb-2" />}
 
             <div className="flex items-center justify-end gap-3">
               <button

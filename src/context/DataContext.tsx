@@ -116,7 +116,7 @@ interface DataContextType {
   deleteCategory: (categoryId: string) => Promise<void>;
   // Bank Account & Statement
   saveBankAccount: (accountData: Partial<BankAccount>) => Promise<string>;
-  deleteBankAccount: (accountId: string) => Promise<void>;
+  deleteBankAccount: (accountId: string) => Promise<{ deletedStatementsCount: number }>;
   saveStatementRecord: (
     statementData: Partial<StatementRecord>,
     updateBalance?: boolean
@@ -1860,18 +1860,65 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return accountId;
   };
 
-  const deleteBankAccount = async (accountId: string): Promise<void> => {
+  const deleteBankAccount = async (
+    accountId: string
+  ): Promise<{ deletedStatementsCount: number }> => {
     if (!currentUser) throw new Error('Unauthorized');
     const path = `bankAccounts/${accountId}`;
 
+    const rawAccount = bankAccounts.find((b) => b.id === accountId);
+    const effectiveAccount = effectiveBankAccounts.find((b) => b.id === accountId);
+    const cleanTargetNum = (
+      effectiveAccount?.accountNumber ||
+      rawAccount?.accountNumber ||
+      ''
+    ).replace(/[^0-9]/g, '');
+
+    const linkedStatements = statementRecords.filter(
+      (s) =>
+        s.accountId === accountId ||
+        (cleanTargetNum !== '' &&
+          (s.accountNumber || '').replace(/[^0-9]/g, '') === cleanTargetNum)
+    );
+
+    if (!isAdmin) {
+      if (rawAccount && rawAccount.createdBy && rawAccount.createdBy !== currentUser.uid) {
+        throw new Error('คุณไม่มีสิทธิ์ลบบัญชีนี้ (เฉพาะผู้สร้างบัญชีหรือผู้ดูแลระบบเท่านั้น)');
+      }
+      if (linkedStatements.some((s) => s.uploadedBy && s.uploadedBy !== currentUser.uid)) {
+        throw new Error(
+          'ไม่สามารถลบบัญชีได้ เนื่องจากมี Statement ที่ผู้ใช้อื่นอัปโหลดผูกอยู่กับบัญชีนี้'
+        );
+      }
+    }
+
+    const refsToDelete = [
+      ...(rawAccount ? [doc(db, 'bankAccounts', accountId)] : []),
+      ...linkedStatements.map((s) => doc(db, 'statements', s.id)),
+    ];
+
     await runWithSaving('กำลังลบบัญชีธนาคาร...', async () => {
       try {
-        await deleteDoc(doc(db, 'bankAccounts', accountId));
+        for (let i = 0; i < refsToDelete.length; i += 400) {
+          const chunk = refsToDelete.slice(i, i + 400);
+          const batch = writeBatch(db);
+          chunk.forEach((ref) => batch.delete(ref));
+          await batch.commit();
+        }
       } catch (error) {
         handleFirestoreError(error, OperationType.DELETE, path);
       }
-      await appendAuditLog('Delete Bank Account', 'bankAccount', accountId, `Deleted bank account ${accountId}`);
+      await appendAuditLog(
+        'Delete Bank Account',
+        'bankAccount',
+        accountId,
+        `Deleted bank account ${effectiveAccount?.bankName || accountId} (${
+          effectiveAccount?.accountNumber || ''
+        }) and ${linkedStatements.length} linked statement(s)`
+      );
     });
+
+    return { deletedStatementsCount: linkedStatements.length };
   };
 
   // ==================== STATEMENT OPERATIONS ====================
