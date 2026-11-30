@@ -567,8 +567,8 @@ service cloud.firestore {
 
     // 9. Express Accounting Chart of Accounts Mappings
     match /expressMappings/{categoryId} {
-      allow get: if isValidId(categoryId) && (isAdmin() || (isSignedIn() && resource.data.expressAccountCode is string));
-      allow list: if isSignedIn() && (isMasterAdminEmail() || resource.data.expressAccountCode is string);
+      allow get: if isValidId(categoryId) && (isAdmin() || (isSignedIn() && resource.data.expressDocType in ['PV', 'PC', 'AP', 'JV']));
+      allow list: if isSignedIn() && (isMasterAdminEmail() || resource.data.expressDocType in ['PV', 'PC', 'AP', 'JV']);
 
       allow create: if isValidId(categoryId)
         && isAdmin()

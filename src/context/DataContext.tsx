@@ -163,7 +163,7 @@ function capString(val: unknown, maxLen: number): string {
 }
 
 export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { currentUser, authReady, isAdmin, isApproved, updateCurrentUserProfile } = useAuth();
+  const { currentUser, firebaseUser, authReady, isAdmin, isApproved, updateCurrentUserProfile } = useAuth();
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [receipts, setReceipts] = useState<Receipt[]>([]);
@@ -249,12 +249,14 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setStatementRecords([]);
       setExpressMappings([]);
       setExpressConfig(null);
+      setFatalListenerError(null);
       setLoadingData(false);
       return;
     }
 
     const canListAll = isMasterAdminEmail(currentUser.email);
     const cleanEmail = currentUser.email.trim().toLowerCase();
+    const authEmail = firebaseUser?.email || cleanEmail;
 
     setLoadingData(true);
     const loadedCollections = new Set<string>();
@@ -306,7 +308,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     // 1. Projects
     const projectsQ = canListAll
       ? collection(db, 'projects')
-      : query(collection(db, 'projects'), where('assignedUsers', 'array-contains', cleanEmail));
+      : query(collection(db, 'projects'), where('assignedUsers', 'array-contains', authEmail));
 
     unsubscribers.push(
       onSnapshot(
@@ -629,9 +631,16 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     // 9. Express Accounting COA Mappings
+    const expressMappingsQ = canListAll
+      ? collection(db, 'expressMappings')
+      : query(
+          collection(db, 'expressMappings'),
+          where('expressDocType', 'in', ['PV', 'PC', 'AP', 'JV'])
+        );
+
     unsubscribers.push(
       onSnapshot(
-        collection(db, 'expressMappings'),
+        expressMappingsQ,
         (snap) => {
           const list: ExpressAccountMapping[] = snap.docs.map((d) => {
             const data = d.data() as Record<string, any>;
@@ -698,7 +707,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => {
       unsubscribers.forEach((unsub) => unsub());
     };
-  }, [authReady, currentUser, isApproved]);
+  }, [authReady, currentUser, firebaseUser, isApproved]);
 
   // Merge active registered users + pre-assigned invites (deduped by email)
   const users = React.useMemo(() => {

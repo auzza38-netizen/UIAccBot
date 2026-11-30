@@ -1,5 +1,7 @@
 import React from 'react';
-import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { AlertTriangle, RefreshCw, LogOut } from 'lucide-react';
+import { signOut } from 'firebase/auth';
+import { auth } from '../firebase';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -66,6 +68,15 @@ export class ErrorBoundary extends React.Component<
     window.location.reload();
   };
 
+  handleSignOutAndReload = async () => {
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore signOut errors
+    }
+    this.handleReload();
+  };
+
   render() {
     if (this.state.hasError) {
       return (
@@ -97,7 +108,16 @@ export class ErrorBoundary extends React.Component<
               {this.state.errorMessage}
             </div>
 
-            <div className="flex justify-end">
+            <div className="flex flex-wrap justify-end gap-2">
+              {this.state.isPermissionError && (
+                <button
+                  onClick={this.handleSignOutAndReload}
+                  className="inline-flex items-center gap-2 px-4 py-2 border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer transition-colors"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>ออกจากระบบ / เปลี่ยนบัญชี</span>
+                </button>
+              )}
               <button
                 onClick={this.handleReload}
                 className="inline-flex items-center gap-2 px-4 py-2 bg-[#0F766E] hover:bg-[#0D645D] text-white rounded-lg text-xs font-semibold cursor-pointer transition-colors"
