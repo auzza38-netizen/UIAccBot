@@ -507,16 +507,16 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
 
       const d = result.data;
 
-      // Populate extracted fields
-      if (d.documentType) setDocumentType(d.documentType);
+      // Populate extracted fields (cleanly clear stale optional values on rescan)
+      setDocumentType(d.documentType || 'receipt');
       if (d.documentDate) setDocumentDate(d.documentDate);
-      if (d.receiptNumber) setReceiptNumber(d.receiptNumber);
-      if (d.vendorName) setVendorName(d.vendorName);
-      if (d.vendorTaxId) setVendorTaxId(d.vendorTaxId);
-      if (d.vendorAddress) setVendorAddress(d.vendorAddress);
-      if (d.customerName) setCustomerName(d.customerName);
-      if (d.customerTaxId) setCustomerTaxId(d.customerTaxId);
-      if (d.customerAddress) setCustomerAddress(d.customerAddress);
+      setReceiptNumber(d.receiptNumber || '');
+      setVendorName(d.vendorName || '');
+      setVendorTaxId(d.vendorTaxId || '');
+      setVendorAddress(d.vendorAddress || '');
+      setCustomerName(d.customerName || '');
+      setCustomerTaxId(d.customerTaxId || '');
+      setCustomerAddress(d.customerAddress || '');
       if (d.subtotal !== null && d.subtotal !== undefined) setSubtotal(d.subtotal);
       if (d.vatAmount !== null && d.vatAmount !== undefined) setVatAmount(d.vatAmount);
       if (d.withholdingTax !== null && d.withholdingTax !== undefined) setWithholdingTax(d.withholdingTax);
@@ -540,9 +540,11 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
         setPdfPages(d.pages);
       }
       if (d.ocrNotes) setOcrNotes(d.ocrNotes);
+      setNeedsReview(Boolean(d.needsReview));
       if (d.needsReview) {
-        setNeedsReview(true);
         setReviewReasons(d.reviewReasons || ['ข้อมูลอาจไม่สมบูรณ์หรือตัวเลขไม่ตรงกัน']);
+      } else {
+        setReviewReasons([]);
       }
 
       // Match suggested category
