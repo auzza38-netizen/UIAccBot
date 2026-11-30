@@ -841,11 +841,17 @@ function mapGeminiApiError(err: any): { status: number; message: string } {
       message: 'โควตาการใช้งาน Gemini API ชั่วคราวเต็มแล้ว กรุณารอสักครู่แล้วลองใหม่อีกครั้ง',
     };
   }
-  if (status === 503 || status === 502 || status === 504 || /UNAVAILABLE|high demand|overloaded/i.test(msg)) {
+  if (status === 504 || /TIMEOUT|ETIMEDOUT/i.test(msg)) {
+    return {
+      status: 504,
+      message: `การอ่านเอกสารใช้เวลานานเกินกำหนด (Timeout: ${msg.slice(0, 140)}) กรุณากด "ลองอ่านภาพใหม่" อีกครั้ง`,
+    };
+  }
+  if (status === 503 || status === 502 || /UNAVAILABLE|high demand|overloaded/i.test(msg)) {
     return {
       status: 503,
       message:
-        'เซิร์ฟเวอร์ Gemini AI มีผู้ใช้งานหนาแน่นชั่วคราว (503) ระบบได้ลองสลับโมเดลสำรองแล้วยังไม่ว่าง กรุณารอ 5-10 วินาทีแล้วกด "ลองอ่านภาพใหม่"',
+        'เซิร์ฟเวอร์ Gemini AI มีผู้ใช้งานหนาแน่นชั่วคราว (503) ระบบได้ลองสลับโมเดลสำรองแล้วยังไม่ว่าง กรุณารอสักครู่แล้วกด "ลองอ่านภาพใหม่"',
     };
   }
   return {
@@ -891,42 +897,80 @@ async function generateContentWithRetryAndFallback(
   ai: GoogleGenAI,
   request: { contents: any; config: any }
 ): Promise<{ response: any; modelUsed: string; fallbackTriggered: boolean }> {
-  const attempts: Array<{ model: string; thinkingLevel: ThinkingLevel; timeoutMs: number }> = [
-    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 12000 },
-    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 10000 },
-  ];
-  let lastError: any;
+  const totalDeadlineMs = 20000;
+  const hedgeDelayMs = 4000;
 
-  for (let i = 0; i < attempts.length; i++) {
-    const { model, thinkingLevel, timeoutMs } = attempts[i];
-    try {
-      const response = await withTimeout(
-        ai.models.generateContent({
-          model,
-          contents: request.contents,
-          config: {
-            ...request.config,
-            thinkingConfig: { thinkingLevel },
-          },
-        }),
-        timeoutMs,
-        model
-      );
-      return {
-        response,
-        modelUsed: model,
-        fallbackTriggered: i > 0,
+  const callModel = async (
+    model: string,
+    thinkingLevel: ThinkingLevel,
+    timeoutMs: number,
+    fallbackTriggered: boolean
+  ) => {
+    const response = await withTimeout(
+      ai.models.generateContent({
+        model,
+        contents: request.contents,
+        config: {
+          ...request.config,
+          thinkingConfig: { thinkingLevel },
+        },
+      }),
+      timeoutMs,
+      model
+    );
+    return { response, modelUsed: model, fallbackTriggered };
+  };
+
+  let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
+  let primarySettled = false;
+
+  const primaryPromise = callModel(
+    'gemini-4-hydrogen',
+    ThinkingLevel.LOW,
+    totalDeadlineMs,
+    false
+  ).finally(() => {
+    primarySettled = true;
+    if (hedgeTimer) clearTimeout(hedgeTimer);
+  });
+
+  const fallbackPromise = new Promise<{ response: any; modelUsed: string; fallbackTriggered: boolean }>(
+    (resolve, reject) => {
+      const startFallback = () => {
+        callModel(
+          'gemini-3.1-flash-lite',
+          ThinkingLevel.MINIMAL,
+          Math.max(4000, totalDeadlineMs - hedgeDelayMs),
+          true
+        ).then(resolve, reject);
       };
-    } catch (err: any) {
-      lastError = err;
-      if (!isTransientGeminiError(err) || i === attempts.length - 1) {
-        throw err;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 150));
-    }
-  }
 
-  throw lastError;
+      hedgeTimer = setTimeout(() => {
+        if (!primarySettled) {
+          startFallback();
+        }
+      }, hedgeDelayMs);
+
+      primaryPromise.catch((err) => {
+        if (hedgeTimer) clearTimeout(hedgeTimer);
+        if (!isTransientGeminiError(err)) {
+          reject(err);
+          return;
+        }
+        startFallback();
+      });
+    }
+  );
+
+  try {
+    return await Promise.any([primaryPromise, fallbackPromise]);
+  } catch (aggErr: any) {
+    const errors: any[] = Array.isArray(aggErr?.errors) ? aggErr.errors : [aggErr];
+    const nonTransient = errors.find((e) => e && !isTransientGeminiError(e));
+    if (nonTransient) throw nonTransient;
+    const picked = errors.find((e) => Number(e?.status) === 503) || errors[errors.length - 1];
+    throw picked || new Error('TIMEOUT: Gemini OCR failed');
+  }
 }
 
 function normalizeOcrPaymentMethod(raw: unknown): string {
@@ -978,6 +1022,108 @@ async function runGeminiReceiptOcr(params: {
     `12. เลือก suggestedCategory ที่ใกล้เคียงที่สุดจากรายการนี้: [${categoryListText}].`,
   ].join('\n');
 
+  const isPdf = params.mimeType === 'application/pdf';
+  const baseProperties: Record<string, any> = {
+    documentType: {
+      type: Type.STRING,
+      description:
+        'Use "tax_invoice" if the document contains "ใบกำกับภาษี" or "Tax Invoice" (including "ใบเสร็จรับเงิน/ใบกำกับภาษี"); "receipt" for general receipts without Tax Invoice; "other" otherwise.',
+    },
+    documentDate: { type: Type.STRING, description: 'Document date in YYYY-MM-DD (Gregorian)' },
+    receiptNumber: {
+      type: Type.STRING,
+      description:
+        'Exact Receipt No. / Tax Invoice No. / Invoice No. (เลขที่ใบกำกับภาษี / เลขที่ใบเสร็จ). Do NOT use Customer Code or Order No. unless no invoice/receipt number exists. Empty string if absent.',
+    },
+    vendorName: { type: Type.STRING, description: 'Seller / Issuer company or shop name from document header' },
+    vendorTaxId: {
+      type: Type.STRING,
+      description:
+        'Seller 13-digit Tax ID (เลขประจำตัวผู้เสียภาษีของผู้ขาย/ผู้ออกใบกำกับภาษี 13 หลัก ไม่รวมเลขสาขา). Empty string if absent.',
+    },
+    vendorAddress: {
+      type: Type.STRING,
+      description:
+        'Full address of the seller/issuer printed in the header (ที่อยู่ร้านค้า/ผู้ขาย รวมสำนักงานใหญ่หรือสาขาที่ออกเอกสาร). Empty string if absent.',
+    },
+    customerName: {
+      type: Type.STRING,
+      description:
+        'Buyer / Customer company or person name from Bill To / ชื่อลูกค้า / นามลูกค้า section. Empty string if absent.',
+    },
+    customerTaxId: {
+      type: Type.STRING,
+      description:
+        'Buyer / Customer 13-digit Tax ID (เลขประจำตัวผู้เสียภาษีของผู้ซื้อ 13 หลัก). Do not confuse with seller Tax ID. Empty string if absent.',
+    },
+    customerAddress: {
+      type: Type.STRING,
+      description: 'Full address of the buyer/customer (ที่อยู่ผู้ซื้อ/ลูกค้า). Empty string if absent.',
+    },
+    subtotal: { type: Type.NUMBER, description: 'Amount before VAT & discount' },
+    vatAmount: { type: Type.NUMBER, description: 'VAT 7% amount, 0 if no VAT' },
+    withholdingTax: { type: Type.NUMBER, description: 'WHT deducted, 0 if none' },
+    discount: { type: Type.NUMBER, description: 'Discount amount, 0 if none' },
+    grandTotal: { type: Type.NUMBER, description: 'Final Net Total / Grand Total paid' },
+    currency: { type: Type.STRING, description: 'Currency code, default THB' },
+    paymentMethod: {
+      type: Type.STRING,
+      description:
+        'Must be one of: "เงินสด", "บัตรเครดิต", "โอนเงินผ่านธนาคาร", "QR PromptPay", "อื่นๆ". Map bank names or bank transfers to "โอนเงินผ่านธนาคาร".',
+    },
+    suggestedCategory: { type: Type.STRING, description: 'Best matching expense category from provided list' },
+    ocrNotes: { type: Type.STRING },
+    needsReview: { type: Type.BOOLEAN },
+    reviewReasons: { type: Type.ARRAY, items: { type: Type.STRING } },
+    items: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          itemName: { type: Type.STRING },
+          quantity: { type: Type.NUMBER },
+          unitPrice: { type: Type.NUMBER },
+          amount: { type: Type.NUMBER },
+          pageNumber: { type: Type.INTEGER },
+        },
+      },
+    },
+  };
+
+  if (isPdf) {
+    baseProperties.totalPagesRead = { type: Type.INTEGER };
+    baseProperties.pages = {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          pageNumber: { type: Type.INTEGER },
+          pageTitle: { type: Type.STRING },
+          receiptNumber: { type: Type.STRING },
+          vendorName: { type: Type.STRING },
+          vendorTaxId: { type: Type.STRING },
+          documentDate: { type: Type.STRING },
+          subtotal: { type: Type.NUMBER },
+          vatAmount: { type: Type.NUMBER },
+          grandTotal: { type: Type.NUMBER },
+          items: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                itemName: { type: Type.STRING },
+                quantity: { type: Type.NUMBER },
+                unitPrice: { type: Type.NUMBER },
+                amount: { type: Type.NUMBER },
+                pageNumber: { type: Type.INTEGER },
+              },
+            },
+          },
+        },
+      },
+    };
+  }
+
   const { response, modelUsed, fallbackTriggered } = await generateContentWithRetryAndFallback(ai, {
     contents: [
       {
@@ -1000,103 +1146,7 @@ async function runGeminiReceiptOcr(params: {
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
-        properties: {
-          documentType: {
-            type: Type.STRING,
-            description:
-              'Use "tax_invoice" if the document contains "ใบกำกับภาษี" or "Tax Invoice" (including "ใบเสร็จรับเงิน/ใบกำกับภาษี"); "receipt" for general receipts without Tax Invoice; "other" otherwise.',
-          },
-          documentDate: { type: Type.STRING, description: 'Document date in YYYY-MM-DD (Gregorian)' },
-          receiptNumber: {
-            type: Type.STRING,
-            description:
-              'Exact Receipt No. / Tax Invoice No. / Invoice No. (เลขที่ใบกำกับภาษี / เลขที่ใบเสร็จ). Do NOT use Customer Code or Order No. unless no invoice/receipt number exists. Empty string if absent.',
-          },
-          vendorName: { type: Type.STRING, description: 'Seller / Issuer company or shop name from document header' },
-          vendorTaxId: {
-            type: Type.STRING,
-            description:
-              'Seller 13-digit Tax ID (เลขประจำตัวผู้เสียภาษีของผู้ขาย/ผู้ออกใบกำกับภาษี 13 หลัก ไม่รวมเลขสาขา). Empty string if absent.',
-          },
-          vendorAddress: {
-            type: Type.STRING,
-            description:
-              'Full address of the seller/issuer printed in the header (ที่อยู่ร้านค้า/ผู้ขาย รวมสำนักงานใหญ่หรือสาขาที่ออกเอกสาร). Empty string if absent.',
-          },
-          customerName: {
-            type: Type.STRING,
-            description:
-              'Buyer / Customer company or person name from Bill To / ชื่อลูกค้า / นามลูกค้า section. Empty string if absent.',
-          },
-          customerTaxId: {
-            type: Type.STRING,
-            description:
-              'Buyer / Customer 13-digit Tax ID (เลขประจำตัวผู้เสียภาษีของผู้ซื้อ 13 หลัก). Do not confuse with seller Tax ID. Empty string if absent.',
-          },
-          customerAddress: {
-            type: Type.STRING,
-            description: 'Full address of the buyer/customer (ที่อยู่ผู้ซื้อ/ลูกค้า). Empty string if absent.',
-          },
-          subtotal: { type: Type.NUMBER, description: 'Amount before VAT & discount' },
-          vatAmount: { type: Type.NUMBER, description: 'VAT 7% amount, 0 if no VAT' },
-          withholdingTax: { type: Type.NUMBER, description: 'WHT deducted, 0 if none' },
-          discount: { type: Type.NUMBER, description: 'Discount amount, 0 if none' },
-          grandTotal: { type: Type.NUMBER, description: 'Final Net Total / Grand Total paid' },
-          currency: { type: Type.STRING, description: 'Currency code, default THB' },
-          paymentMethod: {
-            type: Type.STRING,
-            description:
-              'Must be one of: "เงินสด", "บัตรเครดิต", "โอนเงินผ่านธนาคาร", "QR PromptPay", "อื่นๆ". Map bank names or bank transfers to "โอนเงินผ่านธนาคาร".',
-          },
-          suggestedCategory: { type: Type.STRING, description: 'Best matching expense category from provided list' },
-          totalPagesRead: { type: Type.INTEGER },
-          ocrNotes: { type: Type.STRING },
-          needsReview: { type: Type.BOOLEAN },
-          reviewReasons: { type: Type.ARRAY, items: { type: Type.STRING } },
-          items: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                itemName: { type: Type.STRING },
-                quantity: { type: Type.NUMBER },
-                unitPrice: { type: Type.NUMBER },
-                amount: { type: Type.NUMBER },
-                pageNumber: { type: Type.INTEGER },
-              },
-            },
-          },
-          pages: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                pageNumber: { type: Type.INTEGER },
-                pageTitle: { type: Type.STRING },
-                receiptNumber: { type: Type.STRING },
-                vendorName: { type: Type.STRING },
-                vendorTaxId: { type: Type.STRING },
-                documentDate: { type: Type.STRING },
-                subtotal: { type: Type.NUMBER },
-                vatAmount: { type: Type.NUMBER },
-                grandTotal: { type: Type.NUMBER },
-                items: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      itemName: { type: Type.STRING },
-                      quantity: { type: Type.NUMBER },
-                      unitPrice: { type: Type.NUMBER },
-                      amount: { type: Type.NUMBER },
-                      pageNumber: { type: Type.INTEGER },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
+        properties: baseProperties,
         required: [
           'documentType',
           'documentDate',

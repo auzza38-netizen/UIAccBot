@@ -321,11 +321,11 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
       const url = URL.createObjectURL(file);
       img.onload = () => {
         URL.revokeObjectURL(url);
-        const maxDim = 1600;
+        const maxDim = 1280;
         let width = img.width;
         let height = img.height;
         const needsResize = width > maxDim || height > maxDim;
-        const needsCompress = file.size > 500 * 1024;
+        const needsCompress = file.size > 300 * 1024;
 
         if (!needsResize && !needsCompress) {
           readFileAsBase64(file).then(resolve);
@@ -349,7 +349,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
           ctx.fillStyle = '#FFFFFF';
           ctx.fillRect(0, 0, width, height);
           ctx.drawImage(img, 0, 0, width, height);
-          resolve(canvas.toDataURL('image/jpeg', 0.85));
+          resolve(canvas.toDataURL('image/jpeg', 0.8));
         } else {
           readFileAsBase64(file).then(resolve);
         }

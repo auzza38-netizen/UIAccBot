@@ -1,5 +1,14 @@
 import { auth } from '../firebase';
 
+async function fetchOcrWithTransientRetry(url: string, init: RequestInit): Promise<Response> {
+  let resp = await fetch(url, init);
+  if (resp.status === 503 || resp.status === 504) {
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    resp = await fetch(url, init);
+  }
+  return resp;
+}
+
 export async function runRealReceiptOcr(params: {
   imageBase64: string;
   fileName?: string;
@@ -18,7 +27,7 @@ export async function runRealReceiptOcr(params: {
   }
   const idToken = await user.getIdToken();
 
-  const resp = await fetch('/api/ocr/receipt', {
+  const resp = await fetchOcrWithTransientRetry('/api/ocr/receipt', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -67,7 +76,7 @@ export async function runRealStatementOcr(params: {
   }
   const idToken = await user.getIdToken();
 
-  const resp = await fetch('/api/ocr/statement', {
+  const resp = await fetchOcrWithTransientRetry('/api/ocr/statement', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
