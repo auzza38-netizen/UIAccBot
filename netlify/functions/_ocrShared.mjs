@@ -211,10 +211,64 @@ export function mapGeminiApiError(err) {
   if (status === 429 || /RESOURCE_EXHAUSTED/i.test(msg)) {
     return { status: 429, message: 'โควตาการใช้งาน Gemini API ชั่วคราวเต็มแล้ว กรุณารอสักครู่' };
   }
+  if (status === 503 || status === 502 || status === 504 || /UNAVAILABLE|high demand|overloaded/i.test(msg)) {
+    return {
+      status: 503,
+      message:
+        'เซิร์ฟเวอร์ Gemini AI มีผู้ใช้งานหนาแน่นชั่วคราว (503) ระบบได้ลองสลับโมเดลสำรองแล้วยังไม่ว่าง กรุณารอ 5-10 วินาทีแล้วกด "ลองอ่านภาพใหม่"',
+    };
+  }
   return {
     status: status >= 400 && status < 600 ? status : 500,
     message: `ไม่สามารถอ่านเอกสารด้วย Gemini Vision OCR ได้: ${msg}`,
   };
+}
+
+function isTransientGeminiError(err) {
+  const status = Number(err?.status || err?.code || err?.statusCode) || 0;
+  const msg = String(err?.message || err || '');
+  return (
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    /UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|ETIMEDOUT|ECONNRESET|fetch failed/i.test(msg)
+  );
+}
+
+async function generateContentWithRetryAndFallback(ai, request) {
+  const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  let lastError;
+
+  for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
+    const model = modelsToTry[mIdx];
+    const maxAttempts = 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: request.contents,
+          config: request.config,
+        });
+        return {
+          response,
+          modelUsed: model,
+          fallbackTriggered: mIdx > 0,
+        };
+      } catch (err) {
+        lastError = err;
+        if (!isTransientGeminiError(err)) {
+          throw err;
+        }
+        if (attempt < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 750 * attempt));
+        }
+      }
+    }
+  }
+
+  throw lastError;
 }
 
 function normalizeOcrPaymentMethod(raw) {
@@ -260,8 +314,7 @@ export async function runGeminiReceiptOcr({ base64Data, mimeType, fileName, cate
     `12. เลือก suggestedCategory ที่ใกล้เคียงที่สุดจาก: [${categoryListText}].`,
   ].join('\n');
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const { response, modelUsed, fallbackTriggered } = await generateContentWithRetryAndFallback(ai, {
     contents: [
       {
         role: 'user',
@@ -455,8 +508,8 @@ export async function runGeminiReceiptOcr({ base64Data, mimeType, fileName, cate
 
   return {
     success: true,
-    modelUsed: 'gemini-4-hydrogen',
-    fallbackTriggered: false,
+    modelUsed,
+    fallbackTriggered,
     executionTimeMs: Date.now() - startedAt,
     data: {
       documentType: normalizedDocType,
@@ -492,8 +545,7 @@ export async function runGeminiStatementOcr({ base64Data, mimeType, fileName }) 
   const startedAt = Date.now();
   const ai = getGeminiClient();
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const { response, modelUsed, fallbackTriggered } = await generateContentWithRetryAndFallback(ai, {
     contents: [
       {
         role: 'user',
@@ -562,7 +614,8 @@ export async function runGeminiStatementOcr({ base64Data, mimeType, fileName }) 
 
   return {
     success: true,
-    modelUsed: 'gemini-4-hydrogen',
+    modelUsed,
+    fallbackTriggered,
     executionTimeMs: Date.now() - startedAt,
     data: {
       bankName: String(parsed.bankName || 'ธนาคารทั่วไป').trim(),
