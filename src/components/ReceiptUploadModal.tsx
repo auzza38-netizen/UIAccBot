@@ -43,7 +43,7 @@ import {
 import { Project, ExpenseCategory, Receipt, ReceiptItem, PDFPageBreakdown } from '../types';
 import { formatCurrency, formatThaiDate, computeBase64Hash } from '../utils/formatters';
 import { checkDuplicateReceipt } from '../services/dbService';
-import { runMockReceiptOcr } from '../services/mockOcrService';
+import { runRealReceiptOcr } from '../services/ocrService';
 
 export interface BatchReceiptItem {
   id: string;
@@ -325,7 +325,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
       const url = URL.createObjectURL(file);
       img.onload = () => {
         URL.revokeObjectURL(url);
-        const maxDim = 2048;
+        const maxDim = 2400;
         let width = img.width;
         let height = img.height;
         if (width > maxDim || height > maxDim) {
@@ -343,7 +343,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
         const ctx = canvas.getContext('2d');
         if (ctx) {
           ctx.drawImage(img, 0, 0, width, height);
-          resolve(canvas.toDataURL('image/jpeg', 0.88));
+          resolve(canvas.toDataURL('image/jpeg', 0.92));
         } else {
           readFileAsBase64(file).then(resolve);
         }
@@ -390,8 +390,10 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
 
       setCurrentStep(3); // Go to review
 
-      // Always perform AI OCR extraction
-      await runAiOcr(base64, file.type, hash);
+      // Always perform real server-side AI OCR extraction
+      const resolvedMime =
+        file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/jpeg');
+      await runAiOcr(base64, resolvedMime, hash);
     } catch (err: any) {
       setOcrError('ไม่สามารถอ่านไฟล์ได้: ' + err.message);
     }
@@ -481,14 +483,15 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     }
   };
 
-  // Run Simulated OCR (Single Mode)
-  const runAiOcr = async (_base64: string, mimeType: string, hash: string) => {
+  // Run Real Server-Side Gemini Vision OCR (Single Mode)
+  const runAiOcr = async (base64: string, mimeType: string, hash: string) => {
     setIsProcessingAI(true);
     setOcrError(null);
     setReviewReasons([]);
 
     try {
-      const result = await runMockReceiptOcr({
+      const result = await runRealReceiptOcr({
+        imageBase64: base64,
         fileName: imageFile?.name,
         mimeType,
         categoryNames: categories.map((c) => c.categoryName),
@@ -567,7 +570,8 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
   // Execute OCR for an individual batch item
   const processBatchItemOCR = async (item: BatchReceiptItem): Promise<BatchReceiptItem> => {
     try {
-      const result = await runMockReceiptOcr({
+      const result = await runRealReceiptOcr({
+        imageBase64: item.base64,
         fileName: item.fileName,
         mimeType: item.mimeType,
         categoryNames: categories.map((c) => c.categoryName),

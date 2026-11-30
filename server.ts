@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { GoogleGenAI, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -717,12 +718,548 @@ function setSameOriginCorsIfAllowed(req: Request, res: Response): boolean {
   return false;
 }
 
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    const err = new Error(
+      'ยังไม่ได้ตั้งค่า GEMINI_API_KEY บนเซิร์ฟเวอร์ กรุณาตรวจสอบ Settings > Secrets แล้วลองใหม่อีกครั้ง'
+    ) as Error & { statusCode?: number };
+    err.statusCode = 503;
+    throw err;
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function parseBase64Payload(
+  rawInput: unknown,
+  fallbackMimeType?: unknown,
+  fileName?: unknown
+): { base64Data: string; mimeType: string } {
+  const raw = typeof rawInput === 'string' ? rawInput.trim() : '';
+  if (!raw) {
+    throw new Error('ไม่พบข้อมูลไฟล์ภาพหรือ PDF สำหรับอ่าน OCR');
+  }
+
+  let detectedMime = '';
+  let base64Data = raw;
+  const dataUrlMatch = raw.match(/^data:([^;]+);base64,([\s\S]+)$/i);
+  if (dataUrlMatch) {
+    detectedMime = dataUrlMatch[1].trim().toLowerCase();
+    base64Data = dataUrlMatch[2].trim();
+  }
+
+  let mimeType =
+    detectedMime ||
+    (typeof fallbackMimeType === 'string' ? fallbackMimeType.trim().toLowerCase() : '');
+
+  if (!mimeType) {
+    const fname = typeof fileName === 'string' ? fileName.toLowerCase() : '';
+    mimeType = fname.endsWith('.pdf') ? 'application/pdf' : 'image/jpeg';
+  }
+
+  const allowedMimes = new Set([
+    'image/jpeg',
+    'image/jpg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+    'application/pdf',
+  ]);
+  if (mimeType === 'image/jpg') mimeType = 'image/jpeg';
+  if (!allowedMimes.has(mimeType)) {
+    throw new Error(`ไม่รองรับชนิดไฟล์ "${mimeType}" สำหรับการอ่าน OCR (รองรับ JPG, PNG, WebP, PDF)`);
+  }
+
+  return { base64Data, mimeType };
+}
+
+function normalizeOcrDateIso(rawDate: unknown): string {
+  const s = typeof rawDate === 'string' ? rawDate.trim() : '';
+  if (!s) return new Date().toISOString().slice(0, 10);
+
+  const isoMatch = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (isoMatch) {
+    let year = Number(isoMatch[1]);
+    if (year >= 2400) year -= 543;
+    const month = isoMatch[2].padStart(2, '0');
+    const day = isoMatch[3].padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  }
+
+  const dmyMatch = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
+  if (dmyMatch) {
+    const day = dmyMatch[1].padStart(2, '0');
+    const month = dmyMatch[2].padStart(2, '0');
+    let year = Number(dmyMatch[3]);
+    if (year < 100) {
+      year = year >= 50 ? 2500 + year - 543 : 2000 + year;
+    } else if (year >= 2400) {
+      year -= 543;
+    }
+    return `${year}-${month}-${day}`;
+  }
+
+  return new Date().toISOString().slice(0, 10);
+}
+
+function numOrZero(val: unknown): number {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  if (typeof val === 'string') {
+    const cleaned = val.replace(/[,\s฿บาท]/g, '');
+    const parsed = Number(cleaned);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+function mapGeminiApiError(err: any): { status: number; message: string } {
+  if (err?.statusCode === 503 || String(err?.message || '').includes('GEMINI_API_KEY')) {
+    return {
+      status: 503,
+      message:
+        'ยังไม่ได้ตั้งค่า GEMINI_API_KEY บนเซิร์ฟเวอร์ กรุณาตรวจสอบค่าใน Settings > Secrets ก่อนใช้งาน OCR',
+    };
+  }
+  const status = Number(err?.status || err?.code) || 500;
+  const msg = err?.message || String(err);
+  if (status === 401 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)) {
+    return {
+      status: 403,
+      message: 'API Key ของ Gemini ไม่ถูกต้องหรือไม่มีสิทธิ์ใช้งาน กรุณาตรวจสอบ Settings > Secrets',
+    };
+  }
+  if (status === 429 || /RESOURCE_EXHAUSTED/i.test(msg)) {
+    return {
+      status: 429,
+      message: 'โควตาการใช้งาน Gemini API ชั่วคราวเต็มแล้ว กรุณารอสักครู่แล้วลองใหม่อีกครั้ง',
+    };
+  }
+  return {
+    status: status >= 400 && status < 600 ? status : 500,
+    message: `ไม่สามารถอ่านเอกสารด้วย Gemini Vision OCR ได้: ${msg}`,
+  };
+}
+
+async function runGeminiReceiptOcr(params: {
+  base64Data: string;
+  mimeType: string;
+  fileName?: string;
+  categoryNames?: string[];
+}) {
+  const startedAt = Date.now();
+  const ai = getGeminiClient();
+  const categoryListText =
+    Array.isArray(params.categoryNames) && params.categoryNames.length > 0
+      ? params.categoryNames.join(', ')
+      : 'ค่าวัสดุสิ้นเปลือง, ค่าน้ำมันเชื้อเพลิง, ค่าอาหารและเครื่องดื่ม, ค่าอุปกรณ์ไอทีและเครื่องมือ, ค่าบริการและค่าธรรมเนียม, ค่าใช้จ่ายเบ็ดเตล็ด';
+
+  const systemInstruction = [
+    'คุณเป็นผู้เชี่ยวชาญด้านบัญชีไทยและ OCR เอกสารใบเสร็จรับเงิน/ใบกำกับภาษี (Thai Tax Invoice & Receipt OCR).',
+    'อ่านตัวเลขและตัวอักษรจากภาพหรือ PDF ตามความเป็นจริงอย่างแม่นยำที่สุด ห้ามคาดเดาหรือแต่งตัวเลขที่ไม่มีในเอกสารเด็ดขาด.',
+    'กฎสำคัญในการอ่านยอดเงิน:',
+    '1. grandTotal คือ "ยอดรวมสุทธิ / ยอดชำระทั้งสิ้น / Net Total / Grand Total" ที่พิมพ์ในบิลเท่านั้น ห้ามนำยอด "เงินสดที่รับมา (Cash/Tendered)" หรือ "เงินทอน (Change)" หรือ "จำนวนชิ้น (Qty)" มาใส่เป็น grandTotal เด็ดขาด.',
+    '2. หากบิลแสดงยอดก่อน VAT (subtotal / Before VAT) และ VAT 7% (vatAmount) แยกไว้ ให้อ่านตรงตามที่พิมพ์ในบิล.',
+    '3. หากบิลระบุว่าเป็นราคารวม VAT 7% (VAT Included) แต่ไม่ได้พิมพ์แยกก่อนภาษีและ VAT ให้คำนวณ subtotal = round2(grandTotal / 1.07) และ vatAmount = round2(grandTotal - subtotal).',
+    '4. หากเป็นบิลเงินสด/ใบเสร็จที่ไม่มี VAT (เช่น ค่าอาหารไม่มี VAT, ร้านค้าไม่จด VAT) ให้ vatAmount = 0 และ subtotal = grandTotal + discount.',
+    '5. วันที่พ.ศ. (เช่น 29/11/2569 หรือ 29 พ.ย. 69) ให้แปลงเป็น ค.ศ. รูปแบบ YYYY-MM-DD เสมอ.',
+    '6. ตรวจสอบรายการสินค้าแต่ละบรรทัด (items): อ่านชื่อรายการ จำนวน ราคาต่อหน่วย และยอดรวมต่อบรรทัดให้ครบถ้วน หากเป็น PDF หลายหน้าให้อ่านทุกหน้าแล้วใส่สรุปแยกรายหน้าใน pages.',
+    `7. เลือก suggestedCategory ที่ใกล้เคียงที่สุดจากรายการนี้: [${categoryListText}].`,
+  ].join('\n');
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType: params.mimeType,
+            data: params.base64Data,
+          },
+        },
+        {
+          text: `อ่านข้อมูลใบเสร็จ/ใบกำกับภาษีจากไฟล์ "${params.fileName || 'receipt'}" แล้วส่งกลับเป็น JSON ตาม schema ที่กำหนด โดยตรวจสอบให้ subtotal - discount + vatAmount - withholdingTax สอดคล้องกับ grandTotal`,
+        },
+      ],
+    },
+    config: {
+      systemInstruction,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          documentType: { type: Type.STRING, description: 'receipt | tax_invoice | other' },
+          documentDate: { type: Type.STRING, description: 'YYYY-MM-DD (Gregorian)' },
+          receiptNumber: { type: Type.STRING },
+          vendorName: { type: Type.STRING },
+          vendorTaxId: { type: Type.STRING },
+          vendorAddress: { type: Type.STRING },
+          customerName: { type: Type.STRING },
+          customerTaxId: { type: Type.STRING },
+          customerAddress: { type: Type.STRING },
+          subtotal: { type: Type.NUMBER, description: 'Amount before VAT & discount' },
+          vatAmount: { type: Type.NUMBER, description: 'VAT 7% amount, 0 if no VAT' },
+          withholdingTax: { type: Type.NUMBER, description: 'WHT deducted, 0 if none' },
+          discount: { type: Type.NUMBER, description: 'Discount amount, 0 if none' },
+          grandTotal: { type: Type.NUMBER, description: 'Final Net Total / Grand Total paid' },
+          currency: { type: Type.STRING },
+          paymentMethod: { type: Type.STRING },
+          suggestedCategory: { type: Type.STRING },
+          totalPagesRead: { type: Type.INTEGER },
+          ocrNotes: { type: Type.STRING },
+          needsReview: { type: Type.BOOLEAN },
+          reviewReasons: { type: Type.ARRAY, items: { type: Type.STRING } },
+          items: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                itemName: { type: Type.STRING },
+                quantity: { type: Type.NUMBER },
+                unitPrice: { type: Type.NUMBER },
+                amount: { type: Type.NUMBER },
+                pageNumber: { type: Type.INTEGER },
+              },
+            },
+          },
+          pages: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                pageNumber: { type: Type.INTEGER },
+                pageTitle: { type: Type.STRING },
+                receiptNumber: { type: Type.STRING },
+                vendorName: { type: Type.STRING },
+                vendorTaxId: { type: Type.STRING },
+                documentDate: { type: Type.STRING },
+                subtotal: { type: Type.NUMBER },
+                vatAmount: { type: Type.NUMBER },
+                grandTotal: { type: Type.NUMBER },
+                items: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      itemName: { type: Type.STRING },
+                      quantity: { type: Type.NUMBER },
+                      unitPrice: { type: Type.NUMBER },
+                      amount: { type: Type.NUMBER },
+                      pageNumber: { type: Type.INTEGER },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        required: ['documentType', 'documentDate', 'vendorName', 'grandTotal'],
+      },
+    },
+  });
+
+  const rawText = (response.text || '{}').trim();
+  const parsed = JSON.parse(rawText) as Record<string, any>;
+
+  let subtotal = round2(Math.max(0, numOrZero(parsed.subtotal)));
+  const vatAmount = round2(Math.max(0, numOrZero(parsed.vatAmount)));
+  const withholdingTax = round2(Math.max(0, numOrZero(parsed.withholdingTax)));
+  const discount = round2(Math.max(0, numOrZero(parsed.discount)));
+  let grandTotal = round2(Math.max(0, numOrZero(parsed.grandTotal)));
+
+  const items = Array.isArray(parsed.items)
+    ? parsed.items.map((it: any) => {
+        const qty = numOrZero(it?.quantity) || 1;
+        const amt = round2(Math.max(0, numOrZero(it?.amount)));
+        const unitP = numOrZero(it?.unitPrice) || (qty > 0 ? round2(amt / qty) : amt);
+        return {
+          itemName: String(it?.itemName || 'รายการสินค้า/บริการ').trim(),
+          quantity: qty,
+          unitPrice: round2(unitP),
+          amount: amt || round2(qty * unitP),
+          pageNumber: Number(it?.pageNumber) || 1,
+        };
+      })
+    : [];
+
+  if (grandTotal === 0 && items.length > 0) {
+    const itemsSum = round2(items.reduce((sum: number, it: any) => sum + (it.amount || 0), 0));
+    grandTotal = round2(Math.max(0, itemsSum - discount + vatAmount - withholdingTax));
+  }
+
+  if (subtotal === 0 && grandTotal > 0) {
+    subtotal = round2(Math.max(0, grandTotal - vatAmount + discount + withholdingTax));
+  }
+
+  const reviewReasons: string[] = Array.isArray(parsed.reviewReasons)
+    ? parsed.reviewReasons.map((r: unknown) => String(r)).filter(Boolean)
+    : [];
+  let needsReview = Boolean(parsed.needsReview);
+
+  const expectedNet = round2(subtotal - discount + vatAmount - withholdingTax);
+  if (grandTotal > 0 && Math.abs(expectedNet - grandTotal) > 1.0) {
+    needsReview = true;
+    reviewReasons.push(
+      `ยอดคำนวณจากยอดก่อนภาษี + VAT (${expectedNet.toLocaleString('th-TH', {
+        minimumFractionDigits: 2,
+      })}) ต่างจากยอดสุทธิที่อ่านได้ (${grandTotal.toLocaleString('th-TH', {
+        minimumFractionDigits: 2,
+      })}) กรุณาตรวจสอบตัวเลขบนบิล`
+    );
+  }
+
+  const normalizedDocType =
+    parsed.documentType === 'tax_invoice' || parsed.documentType === 'other'
+      ? parsed.documentType
+      : vatAmount > 0
+      ? 'tax_invoice'
+      : 'receipt';
+
+  const pages = Array.isArray(parsed.pages)
+    ? parsed.pages.map((p: any, idx: number) => ({
+        pageNumber: Number(p?.pageNumber) || idx + 1,
+        pageTitle: String(p?.pageTitle || `หน้า ${idx + 1}`),
+        receiptNumber: String(p?.receiptNumber || ''),
+        vendorName: String(p?.vendorName || parsed.vendorName || ''),
+        vendorTaxId: String(p?.vendorTaxId || parsed.vendorTaxId || ''),
+        documentDate: normalizeOcrDateIso(p?.documentDate || parsed.documentDate),
+        subtotal: round2(numOrZero(p?.subtotal)),
+        vatAmount: round2(numOrZero(p?.vatAmount)),
+        grandTotal: round2(numOrZero(p?.grandTotal)),
+        items: Array.isArray(p?.items)
+          ? p.items.map((it: any) => ({
+              itemName: String(it?.itemName || 'รายการ').trim(),
+              quantity: numOrZero(it?.quantity) || 1,
+              unitPrice: round2(numOrZero(it?.unitPrice)),
+              amount: round2(numOrZero(it?.amount)),
+              pageNumber: Number(it?.pageNumber) || Number(p?.pageNumber) || idx + 1,
+            }))
+          : [],
+      }))
+    : [];
+
+  return {
+    success: true,
+    modelUsed: 'gemini-4-hydrogen',
+    fallbackTriggered: false,
+    executionTimeMs: Date.now() - startedAt,
+    data: {
+      documentType: normalizedDocType,
+      documentDate: normalizeOcrDateIso(parsed.documentDate),
+      receiptNumber: String(parsed.receiptNumber || '').trim(),
+      vendorName: String(parsed.vendorName || 'ไม่ระบุชื่อร้าน').trim(),
+      vendorTaxId: String(parsed.vendorTaxId || '').replace(/[^0-9]/g, ''),
+      vendorAddress: String(parsed.vendorAddress || '').trim(),
+      customerName: String(parsed.customerName || '').trim(),
+      customerTaxId: String(parsed.customerTaxId || '').replace(/[^0-9]/g, ''),
+      customerAddress: String(parsed.customerAddress || '').trim(),
+      subtotal,
+      vatAmount,
+      withholdingTax,
+      discount,
+      grandTotal,
+      currency: String(parsed.currency || 'THB').trim() || 'THB',
+      paymentMethod: String(parsed.paymentMethod || 'เงินสด').trim() || 'เงินสด',
+      suggestedCategory: String(parsed.suggestedCategory || '').trim(),
+      totalPagesRead: Number(parsed.totalPagesRead) || Math.max(1, pages.length),
+      pages,
+      items,
+      ocrNotes:
+        String(parsed.ocrNotes || '').trim() ||
+        `อ่านเอกสารจริงด้วย Gemini Vision OCR (${params.fileName || 'receipt'})`,
+      needsReview,
+      reviewReasons,
+    },
+  };
+}
+
+async function runGeminiStatementOcr(params: {
+  base64Data: string;
+  mimeType: string;
+  fileName?: string;
+}) {
+  const startedAt = Date.now();
+  const ai = getGeminiClient();
+
+  const systemInstruction = [
+    'คุณเป็นผู้เชี่ยวชาญด้านบัญชีและการอ่าน Bank Statement ธนาคารไทย (KBank, SCB, BBL, KTB, BAY, TTB, GSB ฯลฯ).',
+    'อ่านรายการเดินบัญชีทุกแถวตามความเป็นจริง ห้ามแต่งตัวเลขหรือข้ามแถว.',
+    '1. แปลงวันที่เป็น ค.ศ. YYYY-MM-DD เสมอ.',
+    '2. แยกถอน/จ่าย (debitAmount) และฝาก/รับ (creditAmount) ให้ถูกต้องตามคอลัมน์และยอดคงเหลือ (balance) ที่เปลี่ยนแปลง.',
+    '3. ส่ง openingBalance (ยอดยกมา), closingBalance (ยอดคงเหลือยกไป), totalDebit, totalCredit, bankName, bankCode, accountNumber, accountName ให้ครบถ้วน.',
+  ].join('\n');
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType: params.mimeType,
+            data: params.base64Data,
+          },
+        },
+        {
+          text: `อ่านรายการเดินบัญชีธนาคาร (Bank Statement) จากไฟล์ "${params.fileName || 'statement'}" เป็น JSON ตาม schema ที่กำหนด`,
+        },
+      ],
+    },
+    config: {
+      systemInstruction,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          bankName: { type: Type.STRING },
+          bankCode: { type: Type.STRING },
+          accountNumber: { type: Type.STRING },
+          accountName: { type: Type.STRING },
+          branchName: { type: Type.STRING },
+          statementPeriodStart: { type: Type.STRING },
+          statementPeriodEnd: { type: Type.STRING },
+          openingBalance: { type: Type.NUMBER },
+          closingBalance: { type: Type.NUMBER },
+          totalDebit: { type: Type.NUMBER },
+          totalCredit: { type: Type.NUMBER },
+          totalPagesRead: { type: Type.INTEGER },
+          ocrNotes: { type: Type.STRING },
+          transactions: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                date: { type: Type.STRING },
+                time: { type: Type.STRING },
+                description: { type: Type.STRING },
+                channel: { type: Type.STRING },
+                debitAmount: { type: Type.NUMBER },
+                creditAmount: { type: Type.NUMBER },
+                balance: { type: Type.NUMBER },
+                referenceNo: { type: Type.STRING },
+              },
+            },
+          },
+        },
+        required: ['bankName', 'transactions'],
+      },
+    },
+  });
+
+  const rawText = (response.text || '{}').trim();
+  const parsed = JSON.parse(rawText) as Record<string, any>;
+
+  const transactions = Array.isArray(parsed.transactions)
+    ? parsed.transactions.map((tx: any, idx: number) => ({
+        id: `tx_ocr_${Date.now()}_${idx}`,
+        date: normalizeOcrDateIso(tx?.date),
+        time: String(tx?.time || ''),
+        description: String(tx?.description || 'รายการเดินบัญชี').trim(),
+        channel: String(tx?.channel || '').trim(),
+        debitAmount: round2(Math.max(0, numOrZero(tx?.debitAmount))),
+        creditAmount: round2(Math.max(0, numOrZero(tx?.creditAmount))),
+        balance: round2(numOrZero(tx?.balance)),
+        referenceNo: String(tx?.referenceNo || '').trim(),
+      }))
+    : [];
+
+  return {
+    success: true,
+    modelUsed: 'gemini-4-hydrogen',
+    executionTimeMs: Date.now() - startedAt,
+    data: {
+      bankName: String(parsed.bankName || 'ธนาคารทั่วไป').trim(),
+      bankCode: String(parsed.bankCode || 'KBANK').trim().toUpperCase(),
+      accountNumber: String(parsed.accountNumber || '').trim(),
+      accountName: String(parsed.accountName || '').trim(),
+      branchName: String(parsed.branchName || '').trim(),
+      statementPeriodStart: parsed.statementPeriodStart
+        ? normalizeOcrDateIso(parsed.statementPeriodStart)
+        : '',
+      statementPeriodEnd: parsed.statementPeriodEnd
+        ? normalizeOcrDateIso(parsed.statementPeriodEnd)
+        : '',
+      openingBalance: round2(numOrZero(parsed.openingBalance)),
+      closingBalance: round2(numOrZero(parsed.closingBalance)),
+      totalDebit: round2(numOrZero(parsed.totalDebit)),
+      totalCredit: round2(numOrZero(parsed.totalCredit)),
+      totalPagesRead: Number(parsed.totalPagesRead) || 1,
+      ocrNotes:
+        String(parsed.ocrNotes || '').trim() ||
+        `อ่าน Statement จริงด้วย Gemini Vision OCR (${params.fileName || 'statement'})`,
+      transactions,
+    },
+  };
+}
+
 async function startServer() {
   const app = express();
   const port = Number(process.env.PORT) || 3000;
   const isProd = process.env.NODE_ENV === 'production';
 
   app.disable('x-powered-by');
+
+  app.post('/api/ocr/receipt', express.json({ limit: '35mb' }), async (req: Request, res: Response) => {
+    if (!setSameOriginCorsIfAllowed(req, res)) {
+      res.status(403).json({ error: 'Cross-origin OCR access denied' });
+      return;
+    }
+    const principal = await authenticateMcpRequest(req);
+    if (!principal || principal.mode !== 'firebase_id_token') {
+      res.status(401).json({ error: 'กรุณาเข้าสู่ระบบด้วยบัญชีผู้ใช้งานที่ยืนยันตัวตนแล้วก่อนใช้ OCR' });
+      return;
+    }
+    try {
+      const { imageBase64, mimeType, fileName, categoryNames } = (req.body || {}) as Record<
+        string,
+        unknown
+      >;
+      const parsed = parseBase64Payload(imageBase64, mimeType, fileName);
+      const result = await runGeminiReceiptOcr({
+        base64Data: parsed.base64Data,
+        mimeType: parsed.mimeType,
+        fileName: typeof fileName === 'string' ? fileName : undefined,
+        categoryNames: Array.isArray(categoryNames)
+          ? categoryNames.map((c) => String(c))
+          : undefined,
+      });
+      res.json(result);
+    } catch (err: any) {
+      const mapped = mapGeminiApiError(err);
+      res.status(mapped.status).json({ success: false, error: mapped.message });
+    }
+  });
+
+  app.post('/api/ocr/statement', express.json({ limit: '35mb' }), async (req: Request, res: Response) => {
+    if (!setSameOriginCorsIfAllowed(req, res)) {
+      res.status(403).json({ error: 'Cross-origin OCR access denied' });
+      return;
+    }
+    const principal = await authenticateMcpRequest(req);
+    if (!principal || principal.mode !== 'firebase_id_token') {
+      res.status(401).json({ error: 'กรุณาเข้าสู่ระบบด้วยบัญชีผู้ใช้งานที่ยืนยันตัวตนแล้วก่อนใช้ OCR' });
+      return;
+    }
+    try {
+      const { imageBase64, mimeType, fileName } = (req.body || {}) as Record<string, unknown>;
+      const parsed = parseBase64Payload(imageBase64, mimeType, fileName);
+      const result = await runGeminiStatementOcr({
+        base64Data: parsed.base64Data,
+        mimeType: parsed.mimeType,
+        fileName: typeof fileName === 'string' ? fileName : undefined,
+      });
+      res.json(result);
+    } catch (err: any) {
+      const mapped = mapGeminiApiError(err);
+      res.status(mapped.status).json({ success: false, error: mapped.message });
+    }
+  });
+
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {

@@ -50,7 +50,7 @@ import {
   cleanNumericAmount,
   extractPageOrderFromFileName,
 } from '../utils/formatters';
-import { runMockStatementOcr } from '../services/mockOcrService';
+import { runRealStatementOcr } from '../services/ocrService';
 
 export interface BatchStatementItem {
   id: string;
@@ -885,9 +885,13 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
     }
   };
 
-  // Simulated Statement OCR runner for Frontend UI Template
+  // Real Server-Side Gemini Vision Statement OCR runner
   const safeFetchStatementOcr = async (bodyObj: any): Promise<any> => {
-    return runMockStatementOcr({ fileName: bodyObj.fileName });
+    return runRealStatementOcr({
+      imageBase64: bodyObj.imageBase64,
+      fileName: bodyObj.fileName,
+      mimeType: bodyObj.mimeType,
+    });
   };
 
   // Helper to run OCR on a single batch item (with optional chained openingBalance from previous page)
