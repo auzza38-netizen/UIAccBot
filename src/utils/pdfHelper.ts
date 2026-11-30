@@ -1,0 +1,143 @@
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+export class PdfPasswordRequiredError extends Error {
+  public readonly kind: 'required' | 'incorrect';
+  constructor(kind: 'required' | 'incorrect') {
+    super(
+      kind === 'incorrect'
+        ? 'รหัสผ่านไฟล์ PDF ไม่ถูกต้อง กรุณาลองใหม่อีกครั้ง'
+        : 'ไฟล์ PDF นี้มีการตั้งรหัสผ่านป้องกัน กรุณากรอกรหัสผ่านเพื่อปลดล็อก'
+    );
+    this.name = 'PdfPasswordRequiredError';
+    this.kind = kind;
+  }
+}
+
+export function base64ToUint8Array(dataUrlOrBase64: string): Uint8Array {
+  const trimmed = (dataUrlOrBase64 || '').trim();
+  const commaIdx = trimmed.indexOf(',');
+  const b64 = commaIdx !== -1 ? trimmed.slice(commaIdx + 1).trim() : trimmed;
+  if (!b64) return new Uint8Array(0);
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function inspectPdfBase64(dataUrlOrBase64: string): {
+  valid: boolean;
+  isEncrypted: boolean;
+  reason?: string;
+} {
+  try {
+    const bytes = base64ToUint8Array(dataUrlOrBase64);
+    if (bytes.length < 16) {
+      return { valid: false, isEncrypted: false, reason: 'ไฟล์ PDF ว่างเปล่าหรือมีขนาดเล็กผิดปกติ' };
+    }
+    const header = String.fromCharCode(...bytes.slice(0, 5));
+    if (header !== '%PDF-') {
+      return { valid: false, isEncrypted: false, reason: 'ไฟล์ไม่ใช่รูปแบบ PDF มาตรฐานหรือไฟล์เสียหาย' };
+    }
+
+    // Scan trailer/catalog bytes for /Encrypt dictionary marker
+    const needle = '/Encrypt';
+    let isEncrypted = false;
+    const textChunkLen = Math.min(bytes.length, 65536);
+    const tailStart = Math.max(0, bytes.length - textChunkLen);
+    let tailText = '';
+    for (let i = tailStart; i < bytes.length; i++) {
+      tailText += String.fromCharCode(bytes[i]);
+    }
+    if (tailText.includes(needle)) {
+      isEncrypted = true;
+    } else if (bytes.length > textChunkLen) {
+      let headText = '';
+      for (let i = 0; i < textChunkLen; i++) {
+        headText += String.fromCharCode(bytes[i]);
+      }
+      if (headText.includes(needle)) {
+        isEncrypted = true;
+      }
+    }
+
+    return { valid: true, isEncrypted };
+  } catch {
+    return { valid: false, isEncrypted: false, reason: 'ไม่สามารถถอดรหัสข้อมูลไฟล์ PDF ได้' };
+  }
+}
+
+export async function renderPdfPagesToImages(
+  dataUrlOrBase64: string,
+  options?: { password?: string; maxPages?: number; maxDim?: number }
+): Promise<Array<{ pageNumber: number; base64DataUrl: string }>> {
+  const bytes = base64ToUint8Array(dataUrlOrBase64);
+  if (bytes.length < 16) {
+    throw new Error('ไฟล์ PDF ว่างเปล่าหรือเสียหาย');
+  }
+
+  let pdfDoc: pdfjsLib.PDFDocumentProxy;
+  try {
+    const loadingTask = pdfjsLib.getDocument({
+      data: bytes,
+      password: options?.password || undefined,
+    });
+    pdfDoc = await loadingTask.promise;
+  } catch (err: any) {
+    if (err?.name === 'PasswordException') {
+      throw new PdfPasswordRequiredError(err?.code === 2 ? 'incorrect' : 'required');
+    }
+    throw new Error(err?.message || 'ไม่สามารถเปิดไฟล์ PDF ได้');
+  }
+
+  const totalPages = pdfDoc.numPages;
+  const maxPages = Math.min(totalPages, options?.maxPages ?? 25);
+  const maxDim = options?.maxDim ?? 1600;
+  const rendered: Array<{ pageNumber: number; base64DataUrl: string }> = [];
+
+  try {
+    for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+      const page = await pdfDoc.getPage(pageNum);
+      const baseViewport = page.getViewport({ scale: 1 });
+      const longestSide = Math.max(baseViewport.width, baseViewport.height, 1);
+      const targetScale = Math.min(2.2, Math.max(1.2, maxDim / longestSide));
+      const viewport = page.getViewport({ scale: targetScale });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(viewport.width);
+      canvas.height = Math.round(viewport.height);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      await page.render({
+        canvasContext: ctx,
+        viewport,
+        canvas,
+      }).promise;
+
+      rendered.push({
+        pageNumber: pageNum,
+        base64DataUrl: canvas.toDataURL('image/jpeg', 0.85),
+      });
+    }
+  } finally {
+    if (typeof (pdfDoc as any).destroy === 'function') {
+      await (pdfDoc as any).destroy().catch(() => {});
+    } else if (typeof pdfDoc.cleanup === 'function') {
+      await pdfDoc.cleanup().catch(() => {});
+    }
+  }
+
+  if (rendered.length === 0) {
+    throw new Error('ไม่พบหน้าเอกสารภายในไฟล์ PDF');
+  }
+
+  return rendered;
+}

@@ -2,7 +2,7 @@ import { auth } from '../firebase';
 
 async function fetchOcrWithTransientRetry(url: string, init: RequestInit): Promise<Response> {
   let resp = await fetch(url, init);
-  if (resp.status === 503 || resp.status === 504) {
+  if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
     await new Promise((resolve) => setTimeout(resolve, 1200));
     resp = await fetch(url, init);
   }

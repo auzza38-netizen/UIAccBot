@@ -39,6 +39,7 @@ import {
   Images,
   HelpCircle,
   RefreshCw,
+  Lock,
 } from 'lucide-react';
 import { BankAccount, StatementRecord, StatementTransaction, AssetType, Project } from '../types';
 import {
@@ -51,6 +52,11 @@ import {
   extractPageOrderFromFileName,
 } from '../utils/formatters';
 import { runRealStatementOcr } from '../services/ocrService';
+import {
+  inspectPdfBase64,
+  renderPdfPagesToImages,
+  PdfPasswordRequiredError,
+} from '../utils/pdfHelper';
 
 export interface BatchStatementItem {
   id: string;
@@ -281,6 +287,9 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
   const [statementBase64, setStatementBase64] = useState<string>('');
   const [isScanningStatement, setIsScanningStatement] = useState<boolean>(false);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [pdfPassword, setPdfPassword] = useState<string>('');
+  const [needsPdfPassword, setNeedsPdfPassword] = useState<boolean>(false);
+  const [pdfPasswordError, setPdfPasswordError] = useState<string | null>(null);
 
   // Extracted Statement Data Review State
   const [extractedStatement, setExtractedStatement] = useState<{
@@ -690,6 +699,47 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
     });
   };
 
+  // Flatten transparent PNGs onto a pure white canvas and keep crisp table resolution for Vision OCR
+  const prepareStatementAssetBase64 = async (
+    file: File
+  ): Promise<{ base64: string; mimeType: string }> => {
+    const rawDataUrl = await readFileAsBase64(file);
+    const lowerName = (file.name || '').toLowerCase();
+    const isPdf = file.type === 'application/pdf' || lowerName.endsWith('.pdf');
+    if (isPdf) {
+      return { base64: rawDataUrl, mimeType: 'application/pdf' };
+    }
+
+    const fallbackMime = file.type || 'image/jpeg';
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Failed to load image'));
+        el.src = rawDataUrl;
+      });
+      const maxDim = 2000;
+      const longest = Math.max(img.width, img.height, 1);
+      const scale = longest > maxDim ? maxDim / longest : 1;
+      const targetW = Math.max(1, Math.round(img.width * scale));
+      const targetH = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return { base64: rawDataUrl, mimeType: fallbackMime };
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, targetW, targetH);
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+      return {
+        base64: canvas.toDataURL('image/jpeg', 0.9),
+        mimeType: 'image/jpeg',
+      };
+    } catch {
+      return { base64: rawDataUrl, mimeType: fallbackMime };
+    }
+  };
+
   // Filter valid statement files (PDF & Images, excluding OS junk)
   const filterValidStatementFiles = (files: File[]): File[] => {
     return files.filter((f) => {
@@ -759,6 +809,9 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
     setStatementBase64('');
     setExtractedStatement(null);
     setScanError(null);
+    setPdfPassword('');
+    setNeedsPdfPassword(false);
+    setPdfPasswordError(null);
     setIsBatchMode(false);
     setBatchItems([]);
     setIsBatchScanning(false);
@@ -787,6 +840,9 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
     }
 
     setScanError(null);
+    setPdfPassword('');
+    setNeedsPdfPassword(false);
+    setPdfPasswordError(null);
 
     // If only 1 file and not in batch mode yet: set as single file
     if (valid.length === 1 && batchItems.length === 0 && !isBatchMode) {
@@ -794,8 +850,8 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
       setStatementFile(f);
       setExtractedStatement(null);
       try {
-        const b64 = await readFileAsBase64(f);
-        setStatementBase64(b64);
+        const prepared = await prepareStatementAssetBase64(f);
+        setStatementBase64(prepared.base64);
       } catch (err: any) {
         setScanError('ไม่สามารถอ่านไฟล์ได้: ' + err.message);
       }
@@ -812,15 +868,15 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
     for (let i = 0; i < valid.length; i++) {
       const f = valid[i];
       try {
-        const b64 = await readFileAsBase64(f);
+        const prepared = await prepareStatementAssetBase64(f);
         newItems.push({
           id: 'batch_' + Date.now() + '_' + i + '_' + Math.random().toString(36).substring(2, 6),
           file: f,
           fileName: f.name,
           filePath: (f as any).webkitRelativePath || f.name,
           fileSize: f.size,
-          mimeType: f.type || (f.name.endsWith('.pdf') ? 'application/pdf' : 'image/jpeg'),
-          base64: b64,
+          mimeType: prepared.mimeType,
+          base64: prepared.base64,
           status: 'pending',
         });
       } catch (err) {
@@ -894,33 +950,15 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
     });
   };
 
-  // Helper to run OCR on a single batch item (with optional chained openingBalance from previous page)
-  const scanSingleBatchItemData = async (item: BatchStatementItem, chainedOpeningBalance?: number) => {
-    let json = await safeFetchStatementOcr({
-      fileName: item.fileName,
-      imageBase64: item.base64,
-      mimeType: item.mimeType,
-      isConfidential: false,
-    });
-
-    // If first attempt returned 0 transactions on a page, retry once automatically
-    if (!Array.isArray(json?.data?.transactions) || json.data.transactions.length === 0) {
-      await new Promise((r) => setTimeout(r, 800));
-      try {
-        const retryJson = await safeFetchStatementOcr({
-          imageBase64: item.base64,
-          mimeType: item.mimeType,
-          isConfidential: false,
-        });
-        if (Array.isArray(retryJson?.data?.transactions) && retryJson.data.transactions.length > 0) {
-          json = retryJson;
-        }
-      } catch {}
-    }
-
-    const d = json.data;
+  // Helper to convert a direct/raw OCR response into our normalized Statement state object
+  const buildExtractedStatementFromResponse = (
+    d: any,
+    chainedOpeningBalance?: number
+  ) => {
     const targetAcc = bankAccounts.find((b) => b.id === scanTargetAccountId);
-    const initialProjId = targetAcc?.projectId || (selectedProjectFilter !== 'all' && selectedProjectFilter !== 'general' ? selectedProjectFilter : '');
+    const initialProjId =
+      targetAcc?.projectId ||
+      (selectedProjectFilter !== 'all' && selectedProjectFilter !== 'general' ? selectedProjectFilter : '');
     const initialProj = initialProjId ? projectsMap[initialProjId] : undefined;
     const initialProjName = initialProj ? getProjectDisplayName(initialProj) : '';
 
@@ -975,6 +1013,151 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
       totalPagesRead: d.totalPagesRead || 1,
       ocrNotes: d.ocrNotes || '',
     };
+  };
+
+  // Fallback helper: render PDF pages client-side (unlocks encrypted/non-standard bank PDFs) and OCR page-by-page
+  const scanStatementViaRenderedPdfPages = async (
+    base64DataUrl: string,
+    fileName: string,
+    password?: string,
+    initialChainedOpening?: number
+  ) => {
+    const renderedPages = await renderPdfPagesToImages(base64DataUrl, {
+      password: password?.trim() || undefined,
+      maxPages: 25,
+      maxDim: 1600,
+    });
+
+    let runningPrevClosing = initialChainedOpening;
+    let firstPageData: ReturnType<typeof buildExtractedStatementFromResponse> | null = null;
+    let lastPageData: ReturnType<typeof buildExtractedStatementFromResponse> | null = null;
+    const allTransactions: ReturnType<typeof buildExtractedStatementFromResponse>['transactions'] = [];
+    const notesList: string[] = [];
+
+    for (const pageImg of renderedPages) {
+      const json = await safeFetchStatementOcr({
+        fileName: `${fileName} (page ${pageImg.pageNumber})`,
+        imageBase64: pageImg.base64DataUrl,
+        mimeType: 'image/jpeg',
+        isConfidential: false,
+      });
+
+      const pageData = buildExtractedStatementFromResponse(json.data, runningPrevClosing);
+      if (!firstPageData) firstPageData = pageData;
+      lastPageData = pageData;
+
+      if (pageData.closingBalance !== 0) {
+        runningPrevClosing = pageData.closingBalance;
+      }
+
+      if (pageData.transactions.length > 0) {
+        allTransactions.push(...pageData.transactions);
+      }
+      if (pageData.ocrNotes) {
+        notesList.push(pageData.ocrNotes);
+      }
+    }
+
+    if (!firstPageData || !lastPageData) {
+      throw new Error('ไม่สามารถอ่านหน้าเอกสารจากไฟล์ PDF ได้');
+    }
+
+    const totalDebitVal =
+      Math.round(allTransactions.reduce((s, tx) => s + (Number(tx.debitAmount) || 0), 0) * 100) / 100 ||
+      firstPageData.totalDebit;
+    const totalCreditVal =
+      Math.round(allTransactions.reduce((s, tx) => s + (Number(tx.creditAmount) || 0), 0) * 100) / 100 ||
+      firstPageData.totalCredit;
+    const lastTxBal = cleanNumericAmount(allTransactions[allTransactions.length - 1]?.balance);
+
+    return {
+      bankName: firstPageData.bankName,
+      bankCode: firstPageData.bankCode,
+      accountNumber: firstPageData.accountNumber || lastPageData.accountNumber,
+      accountName: firstPageData.accountName || lastPageData.accountName,
+      branchName: firstPageData.branchName || lastPageData.branchName,
+      projectId: firstPageData.projectId,
+      statementPeriodStart: firstPageData.statementPeriodStart || lastPageData.statementPeriodStart,
+      statementPeriodEnd: lastPageData.statementPeriodEnd || firstPageData.statementPeriodEnd,
+      openingBalance: firstPageData.openingBalance,
+      closingBalance: lastPageData.closingBalance || lastTxBal || firstPageData.closingBalance,
+      totalDebit: totalDebitVal,
+      totalCredit: totalCreditVal,
+      transactions: allTransactions,
+      totalPagesRead: renderedPages.length,
+      ocrNotes:
+        notesList.join(' | ') ||
+        (renderedPages.length > 1 ? `แปลง PDF เป็นภาพและอ่านครบ ${renderedPages.length} หน้า` : ''),
+    };
+  };
+
+  const hasUsableStatementAmounts = (stmt: {
+    openingBalance: number;
+    closingBalance: number;
+    transactions: Array<{ debitAmount?: number; creditAmount?: number; balance: number }>;
+  }) => {
+    if (!Array.isArray(stmt.transactions) || stmt.transactions.length === 0) return false;
+    const anyRowHasNum = stmt.transactions.some(
+      (t) => (t.debitAmount || 0) > 0 || (t.creditAmount || 0) > 0 || t.balance !== 0
+    );
+    return anyRowHasNum || stmt.openingBalance !== 0 || stmt.closingBalance !== 0;
+  };
+
+  // Helper to run OCR on a single batch item (with optional chained openingBalance from previous page)
+  const scanSingleBatchItemData = async (item: BatchStatementItem, chainedOpeningBalance?: number) => {
+    const isPdf = item.mimeType === 'application/pdf' || item.fileName.toLowerCase().endsWith('.pdf');
+
+    if (isPdf) {
+      const inspection = inspectPdfBase64(item.base64);
+      if (!inspection.valid) {
+        throw new Error(inspection.reason || 'ไฟล์ PDF ว่างเปล่าหรือเสียหาย');
+      }
+      if (inspection.isEncrypted) {
+        return scanStatementViaRenderedPdfPages(item.base64, item.fileName, undefined, chainedOpeningBalance);
+      }
+    }
+
+    try {
+      let json = await safeFetchStatementOcr({
+        fileName: item.fileName,
+        imageBase64: item.base64,
+        mimeType: item.mimeType,
+        isConfidential: false,
+      });
+
+      let built = buildExtractedStatementFromResponse(json.data, chainedOpeningBalance);
+
+      // If first attempt returned 0 transactions or all-zero amounts across every row, retry once automatically
+      if (!hasUsableStatementAmounts(built)) {
+        await new Promise((r) => setTimeout(r, 900));
+        try {
+          const retryJson = await safeFetchStatementOcr({
+            fileName: item.fileName,
+            imageBase64: item.base64,
+            mimeType: item.mimeType,
+            isConfidential: false,
+          });
+          const retryBuilt = buildExtractedStatementFromResponse(retryJson.data, chainedOpeningBalance);
+          if (hasUsableStatementAmounts(retryBuilt) || retryBuilt.transactions.length > built.transactions.length) {
+            built = retryBuilt;
+          }
+        } catch {}
+      }
+
+      if (built.transactions.length > 0 && !hasUsableStatementAmounts(built)) {
+        throw new Error(
+          'AI อ่านตัวเลขเงินเข้า-เงินออกจากภาพไม่ครบถ้วน (อ่านได้ 0.00 ทุกแถว) กรุณากดปุ่มอ่านใหม่'
+        );
+      }
+
+      return built;
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (isPdf && /empty|corrupted|malformed|เข้ารหัส|รหัสผ่าน|INVALID_ARGUMENT/i.test(msg)) {
+        return scanStatementViaRenderedPdfPages(item.base64, item.fileName, undefined, chainedOpeningBalance);
+      }
+      throw err;
+    }
   };
 
   // Batch Scan All Items sequentially (with cross-page running balance chaining)
@@ -1231,61 +1414,90 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
       return;
     }
 
+    const mimeType =
+      statementFile.type || (statementFile.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/jpeg');
+    const isPdf = mimeType === 'application/pdf' || statementFile.name.toLowerCase().endsWith('.pdf');
+
+    if (isPdf) {
+      const inspection = inspectPdfBase64(statementBase64);
+      if (!inspection.valid) {
+        setScanError(inspection.reason || 'ไฟล์ PDF ว่างเปล่าหรือเสียหาย');
+        return;
+      }
+    }
+
     setIsScanningStatement(true);
     setScanError(null);
+    setPdfPasswordError(null);
 
     try {
-      const json = await safeFetchStatementOcr({
-        fileName: statementFile.name,
-        imageBase64: statementBase64,
-        mimeType: statementFile.type || (statementFile.name.endsWith('.pdf') ? 'application/pdf' : 'image/jpeg'),
-        isConfidential: false,
-      });
+      let extractedData: ReturnType<typeof buildExtractedStatementFromResponse>;
 
-      const d = json.data;
-      const targetAcc = bankAccounts.find((b) => b.id === scanTargetAccountId);
-      const initialProjId = targetAcc?.projectId || (selectedProjectFilter !== 'all' && selectedProjectFilter !== 'general' ? selectedProjectFilter : '');
-      const initialProj = initialProjId ? projectsMap[initialProjId] : undefined;
-      const initialProjName = initialProj ? getProjectDisplayName(initialProj) : undefined;
+      if (isPdf) {
+        const inspection = inspectPdfBase64(statementBase64);
+        if (inspection.isEncrypted || needsPdfPassword) {
+          extractedData = await scanStatementViaRenderedPdfPages(
+            statementBase64,
+            statementFile.name,
+            pdfPassword
+          );
+        } else {
+          try {
+            const json = await safeFetchStatementOcr({
+              fileName: statementFile.name,
+              imageBase64: statementBase64,
+              mimeType,
+              isConfidential: false,
+            });
+            extractedData = buildExtractedStatementFromResponse(json.data);
+          } catch (directErr: any) {
+            const directMsg = String(directErr?.message || '');
+            if (/empty|corrupted|malformed|เข้ารหัส|รหัสผ่าน|INVALID_ARGUMENT/i.test(directMsg)) {
+              extractedData = await scanStatementViaRenderedPdfPages(
+                statementBase64,
+                statementFile.name,
+                pdfPassword
+              );
+            } else {
+              throw directErr;
+            }
+          }
+        }
+      } else {
+        const effectiveMime = statementBase64.startsWith('data:image/jpeg')
+          ? 'image/jpeg'
+          : mimeType;
+        const json = await safeFetchStatementOcr({
+          fileName: statementFile.name,
+          imageBase64: statementBase64,
+          mimeType: effectiveMime,
+          isConfidential: false,
+        });
+        extractedData = buildExtractedStatementFromResponse(json.data);
+        if (extractedData.transactions.length > 0 && !hasUsableStatementAmounts(extractedData)) {
+          await new Promise((r) => setTimeout(r, 900));
+          try {
+            const retryJson = await safeFetchStatementOcr({
+              fileName: statementFile.name,
+              imageBase64: statementBase64,
+              mimeType: effectiveMime,
+              isConfidential: false,
+            });
+            const retryBuilt = buildExtractedStatementFromResponse(retryJson.data);
+            if (hasUsableStatementAmounts(retryBuilt)) {
+              extractedData = retryBuilt;
+            }
+          } catch {}
+        }
+      }
 
-      const normalizedTxs = normalizeStatementTransactionsList(
-        Array.isArray(d.transactions) ? d.transactions : [],
-        cleanNumericAmount(d.openingBalance)
-      ).map((norm) => ({
-        ...norm,
-        date: normalizeDateISO(norm.date) || norm.date,
-        projectId: initialProjId || undefined,
-        projectName: initialProjName,
-      }));
-
-      const totalDebitVal =
-        cleanNumericAmount(d.totalDebit) ||
-        Math.round(normalizedTxs.reduce((s, tx) => s + (tx.debitAmount || 0), 0) * 100) / 100;
-      const totalCreditVal =
-        cleanNumericAmount(d.totalCredit) ||
-        Math.round(normalizedTxs.reduce((s, tx) => s + (tx.creditAmount || 0), 0) * 100) / 100;
-
-      setExtractedStatement({
-        bankName: d.bankName || 'ธนาคารกสิกรไทย',
-        bankCode: d.bankCode || 'KBANK',
-        accountNumber: d.accountNumber || '',
-        accountName: d.accountName || '',
-        branchName: d.branchName || '',
-        projectId: initialProjId,
-        statementPeriodStart: normalizeDateISO(d.statementPeriodStart) || '',
-        statementPeriodEnd: normalizeDateISO(d.statementPeriodEnd) || '',
-        openingBalance: cleanNumericAmount(d.openingBalance),
-        closingBalance: cleanNumericAmount(d.closingBalance),
-        totalDebit: totalDebitVal,
-        totalCredit: totalCreditVal,
-        transactions: normalizedTxs,
-        totalPagesRead: d.totalPagesRead || 1,
-        ocrNotes: d.ocrNotes || '',
-      });
+      setNeedsPdfPassword(false);
+      setPdfPasswordError(null);
+      setExtractedStatement(extractedData);
 
       // Try auto-matching target account
-      if (d.accountNumber) {
-        const cleanExtracted = d.accountNumber.replace(/[^0-9]/g, '');
+      if (extractedData.accountNumber) {
+        const cleanExtracted = extractedData.accountNumber.replace(/[^0-9]/g, '');
         const matched = bankAccounts.find(
           (b) => b.accountNumber.replace(/[^0-9]/g, '') === cleanExtracted
         );
@@ -1294,21 +1506,31 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
           if (matched.projectId) {
             const matchedProj = projectsMap[matched.projectId || ''];
             const matchedProjName = matchedProj ? getProjectDisplayName(matchedProj) : undefined;
-            setExtractedStatement((prev) => prev ? {
-              ...prev,
-              projectId: matched.projectId,
-              transactions: prev.transactions.map((t) => ({
-                ...t,
-                projectId: t.projectId || matched.projectId,
-                projectName: matchedProjName,
-              })),
-            } : null);
+            setExtractedStatement((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    projectId: matched.projectId,
+                    transactions: prev.transactions.map((t) => ({
+                      ...t,
+                      projectId: t.projectId || matched.projectId,
+                      projectName: matchedProjName,
+                    })),
+                  }
+                : null
+            );
           }
         }
       }
     } catch (err: any) {
-      console.error('Statement OCR error:', err);
-      setScanError(err.message || 'ไม่สามารถอ่านไฟล์ Statement ได้');
+      if (err instanceof PdfPasswordRequiredError || err?.name === 'PdfPasswordRequiredError') {
+        setNeedsPdfPassword(true);
+        setScanError(null);
+        setPdfPasswordError(err.kind === 'incorrect' ? err.message : null);
+      } else {
+        console.error('Statement OCR error:', err);
+        setScanError(err.message || 'ไม่สามารถอ่านไฟล์ Statement ได้');
+      }
     } finally {
       setIsScanningStatement(false);
     }
@@ -3072,6 +3294,61 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
                       </div>
                     )}
                   </div>
+
+                  {needsPdfPassword && (
+                    <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-2.5 text-xs">
+                      <div className="flex items-start gap-2.5">
+                        <Lock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        <div className="space-y-1">
+                          <p className="font-bold text-amber-900">
+                            ไฟล์ Statement PDF นี้มีการตั้งรหัสผ่านป้องกันจากธนาคาร
+                          </p>
+                          <p className="text-amber-800">
+                            กรุณากรอกรหัสผ่านของไฟล์ PDF (เช่น วันเดือนปีเกิด หรือรหัสผ่านที่ธนาคารกำหนด) เพื่อปลดล็อกและให้ AI อ่านข้อมูลอัตโนมัติ
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="password"
+                          value={pdfPassword}
+                          onChange={(e) => {
+                            setPdfPassword(e.target.value);
+                            if (pdfPasswordError) setPdfPasswordError(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !isScanningStatement && pdfPassword.trim()) {
+                              e.preventDefault();
+                              handleScanStatementAI();
+                            }
+                          }}
+                          placeholder="กรอกรหัสผ่านไฟล์ PDF..."
+                          className="flex-1 px-3 py-2 bg-white border border-amber-300 rounded-lg text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-400"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleScanStatementAI}
+                          disabled={isScanningStatement || !pdfPassword.trim()}
+                          className="px-4 py-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold rounded-lg transition cursor-pointer shrink-0 flex items-center justify-center gap-1.5"
+                        >
+                          {isScanningStatement ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              กำลังปลดล็อก...
+                            </>
+                          ) : (
+                            <>
+                              <Lock className="w-3.5 h-3.5" />
+                              ปลดล็อกและอ่าน Statement
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      {pdfPasswordError && (
+                        <p className="text-rose-600 font-semibold">{pdfPasswordError}</p>
+                      )}
+                    </div>
+                  )}
 
                   {scanError && (
                     <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-start gap-2">

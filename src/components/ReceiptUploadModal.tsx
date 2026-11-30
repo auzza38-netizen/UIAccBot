@@ -44,6 +44,7 @@ import { Project, ExpenseCategory, Receipt, ReceiptItem, PDFPageBreakdown } from
 import { formatCurrency, formatThaiDate, computeBase64Hash } from '../utils/formatters';
 import { checkDuplicateReceipt } from '../services/dbService';
 import { runRealReceiptOcr } from '../services/ocrService';
+import { inspectPdfBase64, renderPdfPagesToImages } from '../utils/pdfHelper';
 
 export interface BatchReceiptItem {
   id: string;
@@ -489,6 +490,54 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     }
   };
 
+  // Helper to run Receipt OCR with automatic PDF validation and client-side page rendering fallback
+  const runReceiptOcrWithPdfFallback = async (
+    base64: string,
+    mimeType: string,
+    fileName?: string
+  ) => {
+    const isPdf =
+      mimeType === 'application/pdf' || (fileName || '').toLowerCase().endsWith('.pdf');
+    const categoryNames = categories.map((c) => c.categoryName);
+
+    if (isPdf) {
+      const inspection = inspectPdfBase64(base64);
+      if (!inspection.valid) {
+        throw new Error(inspection.reason || 'ไฟล์ PDF ว่างเปล่าหรือเสียหาย');
+      }
+      if (inspection.isEncrypted) {
+        const pages = await renderPdfPagesToImages(base64, { maxPages: 1, maxDim: 1400 });
+        return runRealReceiptOcr({
+          imageBase64: pages[0].base64DataUrl,
+          fileName: fileName ? `${fileName} (page 1)` : undefined,
+          mimeType: 'image/jpeg',
+          categoryNames,
+        });
+      }
+    }
+
+    try {
+      return await runRealReceiptOcr({
+        imageBase64: base64,
+        fileName,
+        mimeType,
+        categoryNames,
+      });
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (isPdf && /empty|corrupted|malformed|เข้ารหัส|รหัสผ่าน|INVALID_ARGUMENT/i.test(msg)) {
+        const pages = await renderPdfPagesToImages(base64, { maxPages: 1, maxDim: 1400 });
+        return runRealReceiptOcr({
+          imageBase64: pages[0].base64DataUrl,
+          fileName: fileName ? `${fileName} (page 1)` : undefined,
+          mimeType: 'image/jpeg',
+          categoryNames,
+        });
+      }
+      throw err;
+    }
+  };
+
   // Run Real Server-Side Gemini Vision OCR (Single Mode)
   const runAiOcr = async (base64: string, mimeType: string, hash: string) => {
     setIsProcessingAI(true);
@@ -496,12 +545,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     setReviewReasons([]);
 
     try {
-      const result = await runRealReceiptOcr({
-        imageBase64: base64,
-        fileName: imageFile?.name,
-        mimeType,
-        categoryNames: categories.map((c) => c.categoryName),
-      });
+      const result = await runReceiptOcrWithPdfFallback(base64, mimeType, imageFile?.name);
 
       if (!result || !result.success) {
         throw new Error('OCR processing failed');
@@ -578,12 +622,11 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
   // Execute OCR for an individual batch item
   const processBatchItemOCR = async (item: BatchReceiptItem): Promise<BatchReceiptItem> => {
     try {
-      const result = await runRealReceiptOcr({
-        imageBase64: item.base64,
-        fileName: item.fileName,
-        mimeType: item.mimeType,
-        categoryNames: categories.map((c) => c.categoryName),
-      });
+      const result = await runReceiptOcrWithPdfFallback(
+        item.base64,
+        item.mimeType,
+        item.fileName
+      );
 
       if (!result || !result.success) {
         return {

@@ -777,7 +777,31 @@ function parseBase64Payload(
     throw new Error(`ไม่รองรับชนิดไฟล์ "${mimeType}" สำหรับการอ่าน OCR (รองรับ JPG, PNG, WebP, PDF)`);
   }
 
-  return { base64Data, mimeType };
+  const cleanB64 = base64Data.replace(/\s+/g, '');
+  const buf = Buffer.from(cleanB64, 'base64');
+  if (!buf || buf.length < 16) {
+    const err: any = new Error('ข้อมูลไฟล์ว่างเปล่าหรือเสียหาย กรุณาเลือกไฟล์ใหม่อีกครั้ง');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  if (mimeType === 'application/pdf') {
+    const header = buf.subarray(0, 5).toString('latin1');
+    if (header !== '%PDF-') {
+      const err: any = new Error('ไฟล์ PDF เสียหายหรือไม่ใช่รูปแบบ PDF มาตรฐาน กรุณาตรวจสอบไฟล์ต้นฉบับ');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (buf.includes('/Encrypt')) {
+      const err: any = new Error(
+        'ไฟล์ PDF นี้มีการเข้ารหัสหรือตั้งรหัสผ่าน/ล็อกสิทธิ์ไว้ (เช่น Bank e-Statement) ระบบไม่สามารถส่งไฟล์ PDF ที่ล็อกอยู่ให้ AI อ่านโดยตรงได้ กรุณาปลดล็อกรหัสผ่านหรืออัปโหลดใหม่'
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+
+  return { base64Data: cleanB64, mimeType };
 }
 
 function normalizeOcrDateIso(rawDate: unknown): string {
@@ -820,6 +844,9 @@ function numOrZero(val: unknown): number {
 }
 
 function mapGeminiApiError(err: any): { status: number; message: string } {
+  if (err?.statusCode === 400) {
+    return { status: 400, message: err.message };
+  }
   if (err?.statusCode === 503 || String(err?.message || '').includes('GEMINI_API_KEY')) {
     return {
       status: 503,
@@ -829,6 +856,13 @@ function mapGeminiApiError(err: any): { status: number; message: string } {
   }
   const status = Number(err?.status || err?.code) || 500;
   const msg = err?.message || String(err);
+  if (status === 400 && /empty,\s*corrupted,\s*or\s*malformed|unable to process input/i.test(msg)) {
+    return {
+      status: 400,
+      message:
+        'ไม่สามารถอ่านไฟล์นี้ได้ เนื่องจากไฟล์อาจเสียหาย ว่างเปล่า หรือเป็น PDF ที่มีการเข้ารหัส/ตั้งรหัสผ่าน (เช่น Bank e-Statement) กรุณาปลดล็อกไฟล์ หรือบันทึกเป็นรูปภาพแล้วอัปโหลดใหม่',
+    };
+  }
   if (status === 401 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)) {
     return {
       status: 403,
@@ -847,7 +881,14 @@ function mapGeminiApiError(err: any): { status: number; message: string } {
       message: `การอ่านเอกสารใช้เวลานานเกินกำหนด (Timeout: ${msg.slice(0, 140)}) กรุณากด "ลองอ่านภาพใหม่" อีกครั้ง`,
     };
   }
-  if (status === 503 || status === 502 || /UNAVAILABLE|high demand|overloaded/i.test(msg)) {
+  if (status === 502 && /INCOMPLETE_OCR/.test(msg)) {
+    return {
+      status: 502,
+      message:
+        'AI อ่านตัวเลขเงินเข้า-เงินออกจากตาราง Statement ไม่ครบถ้วน ระบบกำลังลองใหม่หรือกรุณากดอ่านใหม่อีกครั้ง',
+    };
+  }
+  if (status === 503 || status === 502 || /UNAVAILABLE|high demand|overloaded|INCOMPLETE_OCR/i.test(msg)) {
     return {
       status: 503,
       message:
@@ -869,7 +910,7 @@ function isTransientGeminiError(err: any): boolean {
     status === 502 ||
     status === 503 ||
     status === 504 ||
-    /UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|TIMEOUT|ETIMEDOUT|ECONNRESET|fetch failed/i.test(msg)
+    /UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|TIMEOUT|ETIMEDOUT|ECONNRESET|fetch failed|INCOMPLETE_OCR/i.test(msg)
   );
 }
 
@@ -895,10 +936,12 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
 
 async function generateContentWithRetryAndFallback(
   ai: GoogleGenAI,
-  request: { contents: any; config: any }
+  request: { contents: any; config: any },
+  options?: { validateText?: (text: string) => boolean }
 ): Promise<{ response: any; modelUsed: string; fallbackTriggered: boolean }> {
   const totalDeadlineMs = 20000;
-  const hedgeDelayMs = 4000;
+  const hedgeDelayMs = 5500;
+  const validateText = options?.validateText;
 
   const callModel = async (
     model: string,
@@ -918,6 +961,11 @@ async function generateContentWithRetryAndFallback(
       timeoutMs,
       model
     );
+    if (validateText && !validateText(response?.text || '')) {
+      const err: any = new Error(`INCOMPLETE_OCR: ${model} returned sparse or zero-amount table rows`);
+      err.status = 502;
+      throw err;
+    }
     return { response, modelUsed: model, fallbackTriggered };
   };
 
@@ -939,7 +987,7 @@ async function generateContentWithRetryAndFallback(
       const startFallback = () => {
         callModel(
           'gemini-3.1-flash-lite',
-          ThinkingLevel.MINIMAL,
+          ThinkingLevel.LOW,
           Math.max(4000, totalDeadlineMs - hedgeDelayMs),
           true
         ).then(resolve, reject);
@@ -968,7 +1016,10 @@ async function generateContentWithRetryAndFallback(
     const errors: any[] = Array.isArray(aggErr?.errors) ? aggErr.errors : [aggErr];
     const nonTransient = errors.find((e) => e && !isTransientGeminiError(e));
     if (nonTransient) throw nonTransient;
-    const picked = errors.find((e) => Number(e?.status) === 503) || errors[errors.length - 1];
+    const picked =
+      errors.find((e) => Number(e?.status) === 502) ||
+      errors.find((e) => Number(e?.status) === 503) ||
+      errors[errors.length - 1];
     throw picked || new Error('TIMEOUT: Gemini OCR failed');
   }
 }
@@ -1285,6 +1336,35 @@ async function runGeminiReceiptOcr(params: {
   };
 }
 
+function isStatementOcrResponseComplete(rawText: string): boolean {
+  try {
+    const parsed = JSON.parse(String(rawText || '{}').trim());
+    const txs = Array.isArray(parsed?.transactions) ? parsed.transactions : [];
+    if (txs.length === 0) return false;
+    const nonOpeningTxs = txs.filter((tx: any) => {
+      const desc = String(tx?.description || '').trim();
+      return !/^(ยอดยกมา|Brought Forward|Beginning Balance|ยอดเริ่มต้น)/i.test(desc);
+    });
+    const rowsToCheck = nonOpeningTxs.length > 0 ? nonOpeningTxs : txs;
+    const rowsWithNumbers = rowsToCheck.filter((tx: any) => {
+      const d = Math.abs(numOrZero(tx?.debitAmount ?? tx?.debit ?? tx?.withdrawalAmount));
+      const c = Math.abs(numOrZero(tx?.creditAmount ?? tx?.credit ?? tx?.depositAmount));
+      const b = numOrZero(tx?.balance ?? tx?.runningBalance);
+      return d > 0 || c > 0 || b !== 0;
+    });
+    if (rowsToCheck.length >= 2) {
+      return rowsWithNumbers.length > 0;
+    }
+    return (
+      rowsWithNumbers.length > 0 ||
+      numOrZero(parsed?.openingBalance) !== 0 ||
+      numOrZero(parsed?.closingBalance) !== 0
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function runGeminiStatementOcr(params: {
   base64Data: string;
   mimeType: string;
@@ -1294,70 +1374,87 @@ async function runGeminiStatementOcr(params: {
   const ai = getGeminiClient();
 
   const systemInstruction = [
-    'คุณเป็นผู้เชี่ยวชาญด้านบัญชีและการอ่าน Bank Statement ธนาคารไทย (KBank, SCB, BBL, KTB, BAY, TTB, GSB ฯลฯ).',
-    'อ่านรายการเดินบัญชีทุกแถวตามความเป็นจริง ห้ามแต่งตัวเลขหรือข้ามแถว.',
-    '1. แปลงวันที่เป็น ค.ศ. YYYY-MM-DD เสมอ.',
-    '2. แยกถอน/จ่าย (debitAmount) และฝาก/รับ (creditAmount) ให้ถูกต้องตามคอลัมน์และยอดคงเหลือ (balance) ที่เปลี่ยนแปลง.',
-    '3. ส่ง openingBalance (ยอดยกมา), closingBalance (ยอดคงเหลือยกไป), totalDebit, totalCredit, bankName, bankCode, accountNumber, accountName ให้ครบถ้วน.',
+    'คุณเป็นผู้เชี่ยวชาญด้านบัญชีและการอ่าน Bank Statement ธนาคารไทยทุกธนาคาร (KBank กสิกรไทย, SCB ไทยพาณิชย์, BBL กรุงเทพ, KTB กรุงไทย, BAY กรุงศรี, TTB ทหารไทยธนชาต, GSB ออมสิน, BAAC ธ.ก.ส., UOB).',
+    'อ่านตัวเลขเงินทุกแถวในตารางเดินบัญชีตามจริงอย่างแม่นยำ ห้ามข้ามตัวเลข ห้ามใส่ 0 แทนตัวเลขที่พิมพ์อยู่ในตารางเด็ดขาด:',
+    '1. ข้อมูลหัวกระดาษ (ตรวจสอบทั้งส่วนบนและส่วนล่างของหน้าต่อเนื่องด้วย): อ่าน bankName, bankCode (KBANK/SCB/BBL/KTB/BAY/TTB/GSB/OTHER), accountNumber (เลขที่บัญชี เช่น xxx-x-xxxxx-x), accountName, branchName, statementPeriodStart, statementPeriodEnd.',
+    '2. สำหรับแถวรายการแต่ละแถว (transactions): อ่านให้ครบทุกช่อง ได้แก่ date (แปลงเป็น YYYY-MM-DD เช่น 14-07-26 หรือ 14/07/2569 -> 2026-07-14), time, description (รายการและรายละเอียดคู่โอน/อ้างอิง), channel (ช่องทาง เช่น K PLUS / Internet / ATM / CDM), debitAmount (จำนวนเงินถอน/โอนออก/จ่ายเป็นเลขบวก หรือ 0), creditAmount (จำนวนเงินฝาก/รับโอนเข้าเป็นเลขบวก หรือ 0), balance (ยอดคงเหลือประจำแถว เป็นเลขจริงทั้งบวกหรือติดลบ OD).',
+    '3. กรณี Bank Statement ที่รวมคอลัมน์ "ถอนเงิน / ฝากเงิน" ไว้ในช่องเดียว (เช่น KBank K-eStatement): ให้ดูคอลัมน์ย่อย/เครื่องหมาย +/- หรือคำอธิบายรายการ ("รับโอน/ฝาก/ดอกเบี้ยรับ" = creditAmount, "โอนเงิน/ชำระเงิน/ถอน/ค่าธรรมเนียม" = debitAmount) และตรวจสอบความถูกต้องกับยอดคงเหลือ (balance) ที่เพิ่มขึ้นหรือลดลงจากแถวก่อนหน้าเสมอ.',
+    '4. แถว "ยอดยกมา / Brought Forward" ให้ใส่ debitAmount = 0, creditAmount = 0 และใส่ยอดเงินยกมาลงใน balance และ openingBalance.',
+    '5. ส่ง openingBalance, closingBalance (ยอดคงเหลือแถวสุดท้ายของหน้า), totalDebit และ totalCredit ให้ถูกต้องครบถ้วน.',
   ].join('\n');
 
-  const { response, modelUsed, fallbackTriggered } = await generateContentWithRetryAndFallback(ai, {
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          {
-            inlineData: {
-              mimeType: params.mimeType,
-              data: params.base64Data,
+  const { response, modelUsed, fallbackTriggered } = await generateContentWithRetryAndFallback(
+    ai,
+    {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              inlineData: {
+                mimeType: params.mimeType,
+                data: params.base64Data,
+              },
             },
-          },
-          {
-            text: `อ่านรายการเดินบัญชีธนาคาร (Bank Statement) จากไฟล์ "${params.fileName || 'statement'}" เป็น JSON ตาม schema ที่กำหนด`,
-          },
-        ],
-      },
-    ],
-    config: {
-      systemInstruction,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          bankName: { type: Type.STRING },
-          bankCode: { type: Type.STRING },
-          accountNumber: { type: Type.STRING },
-          accountName: { type: Type.STRING },
-          branchName: { type: Type.STRING },
-          statementPeriodStart: { type: Type.STRING },
-          statementPeriodEnd: { type: Type.STRING },
-          openingBalance: { type: Type.NUMBER },
-          closingBalance: { type: Type.NUMBER },
-          totalDebit: { type: Type.NUMBER },
-          totalCredit: { type: Type.NUMBER },
-          totalPagesRead: { type: Type.INTEGER },
-          ocrNotes: { type: Type.STRING },
-          transactions: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                date: { type: Type.STRING },
-                time: { type: Type.STRING },
-                description: { type: Type.STRING },
-                channel: { type: Type.STRING },
-                debitAmount: { type: Type.NUMBER },
-                creditAmount: { type: Type.NUMBER },
-                balance: { type: Type.NUMBER },
-                referenceNo: { type: Type.STRING },
+            {
+              text: `อ่านข้อมูลหัวบัญชีและรายการเดินบัญชีทุกแถวจาก Bank Statement ไฟล์ "${params.fileName || 'statement'}" ให้ครบทุกตัวเลข (เงินออก debitAmount, เงินเข้า creditAmount, ยอดคงเหลือ balance, รายละเอียด description, เลขที่บัญชี accountNumber) ส่งกลับเป็น JSON ตาม schema ที่กำหนด`,
+            },
+          ],
+        },
+      ],
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            bankName: { type: Type.STRING, description: 'Bank name in Thai or English, e.g. ธนาคารกสิกรไทย / Kasikornbank' },
+            bankCode: { type: Type.STRING, description: 'Short bank code: KBANK, SCB, BBL, KTB, BAY, TTB, GSB, OTHER' },
+            accountNumber: { type: Type.STRING, description: 'Bank account number printed in page header (เลขที่บัญชี), empty string if absent' },
+            accountName: { type: Type.STRING, description: 'Account holder name printed on page header' },
+            branchName: { type: Type.STRING, description: 'Branch name if printed' },
+            statementPeriodStart: { type: Type.STRING, description: 'Period start YYYY-MM-DD' },
+            statementPeriodEnd: { type: Type.STRING, description: 'Period end YYYY-MM-DD' },
+            openingBalance: { type: Type.NUMBER, description: 'Opening / Brought Forward balance (ยอดยกมา) as number' },
+            closingBalance: { type: Type.NUMBER, description: 'Closing balance / balance of the last row (ยอดคงเหลือยกไป) as number' },
+            totalDebit: { type: Type.NUMBER, description: 'Sum of all withdrawals (เงินออกรวม) on this page/statement' },
+            totalCredit: { type: Type.NUMBER, description: 'Sum of all deposits (เงินเข้ารวม) on this page/statement' },
+            totalPagesRead: { type: Type.INTEGER },
+            ocrNotes: { type: Type.STRING },
+            transactions: {
+              type: Type.ARRAY,
+              description: 'Every transaction row in table order including Brought Forward (ยอดยกมา)',
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  date: { type: Type.STRING, description: 'Transaction date normalized to Gregorian YYYY-MM-DD' },
+                  time: { type: Type.STRING, description: 'Time HH:mm if printed, otherwise empty string' },
+                  description: { type: Type.STRING, description: 'Exact Thai/English transaction description + details (รายการ/รายละเอียด)' },
+                  channel: { type: Type.STRING, description: 'Channel such as K PLUS, Internet, ATM, Branch' },
+                  debitAmount: { type: Type.NUMBER, description: 'Withdrawal / Transfer-out / Payment / Fee amount (เงินออก) as positive number, 0 if deposit' },
+                  creditAmount: { type: Type.NUMBER, description: 'Deposit / Transfer-in / Interest amount (เงินเข้า) as positive number, 0 if withdrawal' },
+                  balance: { type: Type.NUMBER, description: 'Exact running balance printed on this row (ยอดคงเหลือ)' },
+                  referenceNo: { type: Type.STRING, description: 'Reference / cheque / terminal number if present' },
+                },
+                required: ['date', 'description', 'debitAmount', 'creditAmount', 'balance'],
               },
             },
           },
+          required: [
+            'bankName',
+            'bankCode',
+            'accountNumber',
+            'openingBalance',
+            'closingBalance',
+            'totalDebit',
+            'totalCredit',
+            'transactions',
+          ],
         },
-        required: ['bankName', 'transactions'],
       },
     },
-  });
+    { validateText: isStatementOcrResponseComplete }
+  );
 
   const rawText = (response.text || '{}').trim();
   const parsed = JSON.parse(rawText) as Record<string, any>;
