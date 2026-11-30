@@ -34,6 +34,11 @@ export async function runRealReceiptOcr(params: {
 
   const payload = await resp.json().catch(() => ({}));
   if (!resp.ok || !payload?.success) {
+    if (resp.status === 404) {
+      throw new Error(
+        'ไม่พบ API อ่านใบเสร็จ (HTTP 404) — หากคุณเปิดผ่านโฮสต์แบบ Static (เช่น Netlify Drop ที่อัปโหลดเฉพาะโฟลเดอร์ dist) ระบบจะไม่มีเซิร์ฟเวอร์อ่าน OCR กรุณาใช้งานผ่านแอปบน AI Studio หรือ Deploy Netlify แบบเต็มโปรเจกต์พร้อมตั้งค่า GEMINI_API_KEY'
+      );
+    }
     throw new Error(
       payload?.error || `ไม่สามารถอ่านใบเสร็จด้วย AI OCR ได้ (HTTP ${resp.status})`
     );
@@ -72,6 +77,11 @@ export async function runRealStatementOcr(params: {
 
   const payload = await resp.json().catch(() => ({}));
   if (!resp.ok || !payload?.success) {
+    if (resp.status === 404) {
+      throw new Error(
+        'ไม่พบ API อ่าน Statement (HTTP 404) — หากคุณเปิดผ่านโฮสต์แบบ Static (เช่น Netlify Drop) ระบบจะไม่มีเซิร์ฟเวอร์อ่าน OCR กรุณาใช้งานผ่านแอปบน AI Studio หรือ Deploy Netlify แบบเต็มโปรเจกต์พร้อมตั้งค่า GEMINI_API_KEY'
+      );
+    }
     throw new Error(
       payload?.error || `ไม่สามารถอ่านไฟล์ Statement ด้วย AI OCR ได้ (HTTP ${resp.status})`
     );
