@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -863,41 +863,66 @@ function isTransientGeminiError(err: any): boolean {
     status === 502 ||
     status === 503 ||
     status === 504 ||
-    /UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|ETIMEDOUT|ECONNRESET|fetch failed/i.test(msg)
+    /UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|TIMEOUT|ETIMEDOUT|ECONNRESET|fetch failed/i.test(msg)
   );
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err: any = new Error(`TIMEOUT: ${label} exceeded ${timeoutMs}ms`);
+      err.status = 504;
+      reject(err);
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 async function generateContentWithRetryAndFallback(
   ai: GoogleGenAI,
   request: { contents: any; config: any }
 ): Promise<{ response: any; modelUsed: string; fallbackTriggered: boolean }> {
-  const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  const attempts: Array<{ model: string; thinkingLevel: ThinkingLevel; timeoutMs: number }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 12000 },
+    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 10000 },
+  ];
   let lastError: any;
 
-  for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
-    const model = modelsToTry[mIdx];
-    const maxAttempts = mIdx === 0 ? 2 : 2;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        const response = await ai.models.generateContent({
+  for (let i = 0; i < attempts.length; i++) {
+    const { model, thinkingLevel, timeoutMs } = attempts[i];
+    try {
+      const response = await withTimeout(
+        ai.models.generateContent({
           model,
           contents: request.contents,
-          config: request.config,
-        });
-        return {
-          response,
-          modelUsed: model,
-          fallbackTriggered: mIdx > 0,
-        };
-      } catch (err: any) {
-        lastError = err;
-        if (!isTransientGeminiError(err)) {
-          throw err;
-        }
-        if (attempt < maxAttempts) {
-          await new Promise((resolve) => setTimeout(resolve, 900 * attempt));
-        }
+          config: {
+            ...request.config,
+            thinkingConfig: { thinkingLevel },
+          },
+        }),
+        timeoutMs,
+        model
+      );
+      return {
+        response,
+        modelUsed: model,
+        fallbackTriggered: i > 0,
+      };
+    } catch (err: any) {
+      lastError = err;
+      if (!isTransientGeminiError(err) || i === attempts.length - 1) {
+        throw err;
       }
+      await new Promise((resolve) => setTimeout(resolve, 150));
     }
   }
 

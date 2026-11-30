@@ -316,19 +316,23 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
       return readFileAsBase64(file);
     }
 
-    if (file.size < 1.5 * 1024 * 1024) {
-      return readFileAsBase64(file);
-    }
-
     return new Promise((resolve) => {
       const img = new Image();
       const url = URL.createObjectURL(file);
       img.onload = () => {
         URL.revokeObjectURL(url);
-        const maxDim = 2400;
+        const maxDim = 1600;
         let width = img.width;
         let height = img.height;
-        if (width > maxDim || height > maxDim) {
+        const needsResize = width > maxDim || height > maxDim;
+        const needsCompress = file.size > 500 * 1024;
+
+        if (!needsResize && !needsCompress) {
+          readFileAsBase64(file).then(resolve);
+          return;
+        }
+
+        if (needsResize) {
           if (width > height) {
             height = Math.round((height * maxDim) / width);
             width = maxDim;
@@ -342,8 +346,10 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
         canvas.height = height;
         const ctx = canvas.getContext('2d');
         if (ctx) {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, width, height);
           ctx.drawImage(img, 0, 0, width, height);
-          resolve(canvas.toDataURL('image/jpeg', 0.92));
+          resolve(canvas.toDataURL('image/jpeg', 0.85));
         } else {
           readFileAsBase64(file).then(resolve);
         }

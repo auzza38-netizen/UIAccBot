@@ -39,6 +39,11 @@ export async function runRealReceiptOcr(params: {
         'ไม่พบ API อ่านใบเสร็จ (HTTP 404) — หากคุณเปิดผ่านโฮสต์แบบ Static (เช่น Netlify Drop ที่อัปโหลดเฉพาะโฟลเดอร์ dist) ระบบจะไม่มีเซิร์ฟเวอร์อ่าน OCR กรุณาใช้งานผ่านแอปบน AI Studio หรือ Deploy Netlify แบบเต็มโปรเจกต์พร้อมตั้งค่า GEMINI_API_KEY'
       );
     }
+    if (resp.status === 504) {
+      throw new Error(
+        'การประมวลผล AI OCR ใช้เวลานานเกินกำหนดของเซิร์ฟเวอร์ (HTTP 504) กรุณาลองกด "ลองอ่านภาพใหม่" อีกครั้ง หรือใช้ไฟล์ภาพ/PDF ที่มีขนาดเล็กลง'
+      );
+    }
     throw new Error(
       payload?.error || `ไม่สามารถอ่านใบเสร็จด้วย AI OCR ได้ (HTTP ${resp.status})`
     );
@@ -80,6 +85,11 @@ export async function runRealStatementOcr(params: {
     if (resp.status === 404) {
       throw new Error(
         'ไม่พบ API อ่าน Statement (HTTP 404) — หากคุณเปิดผ่านโฮสต์แบบ Static (เช่น Netlify Drop) ระบบจะไม่มีเซิร์ฟเวอร์อ่าน OCR กรุณาใช้งานผ่านแอปบน AI Studio หรือ Deploy Netlify แบบเต็มโปรเจกต์พร้อมตั้งค่า GEMINI_API_KEY'
+      );
+    }
+    if (resp.status === 504) {
+      throw new Error(
+        'การอ่านไฟล์ Statement ใช้เวลานานเกินกำหนดของเซิร์ฟเวอร์ (HTTP 504) กรุณาลองใหม่อีกครั้ง หรือแบ่งช่วงเดือนของไฟล์ PDF ให้สั้นลง'
       );
     }
     throw new Error(
