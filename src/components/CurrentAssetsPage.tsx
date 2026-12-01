@@ -57,6 +57,7 @@ import {
   renderPdfPagesToImages,
   PdfPasswordRequiredError,
 } from '../utils/pdfHelper';
+import { ThaiDateInput } from './ThaiDateInput';
 
 export interface BatchStatementItem {
   id: string;
@@ -3494,25 +3495,21 @@ export const CurrentAssetsPage: React.FC<CurrentAssetsPageProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">วันที่เริ่มต้น Statement:</label>
-                    <input
-                      type="date"
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">วันที่เริ่มต้น Statement (พ.ศ.):</label>
+                    <ThaiDateInput
                       value={extractedStatement.statementPeriodStart}
-                      onChange={(e) =>
-                        setExtractedStatement({ ...extractedStatement, statementPeriodStart: e.target.value })
+                      onChange={(iso) =>
+                        setExtractedStatement({ ...extractedStatement, statementPeriodStart: iso })
                       }
-                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-slate-900"
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">วันที่สิ้นสุด Statement:</label>
-                    <input
-                      type="date"
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">วันที่สิ้นสุด Statement (พ.ศ.):</label>
+                    <ThaiDateInput
                       value={extractedStatement.statementPeriodEnd}
-                      onChange={(e) =>
-                        setExtractedStatement({ ...extractedStatement, statementPeriodEnd: e.target.value })
+                      onChange={(iso) =>
+                        setExtractedStatement({ ...extractedStatement, statementPeriodEnd: iso })
                       }
-                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-slate-900"
                     />
                   </div>
                 </div>

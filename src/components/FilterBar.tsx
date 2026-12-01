@@ -8,6 +8,7 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { DateFilterPreset } from '../types';
+import { ThaiDateInput } from './ThaiDateInput';
 
 export const FilterBar: React.FC = () => {
   const { filters, setFilters, resetFilters, projects, categories } = useData();
@@ -160,19 +161,17 @@ export const FilterBar: React.FC = () => {
       {/* Custom Date Pickers if 'custom' is active */}
       {filters.datePreset === 'custom' && (
         <div className="mt-3 pt-3 border-t border-slate-100 flex flex-wrap items-center gap-3 text-xs">
-          <span className="text-slate-500 font-medium">จากวันที่</span>
-          <input
-            type="date"
+          <span className="text-slate-500 font-medium">จากวันที่ (พ.ศ.)</span>
+          <ThaiDateInput
+            compact
             value={filters.startDate}
-            onChange={(e) => setFilters((prev) => ({ ...prev, startDate: e.target.value }))}
-            className="h-8.5 px-3 border border-slate-200 rounded-lg bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600 font-mono"
+            onChange={(iso) => setFilters((prev) => ({ ...prev, startDate: iso }))}
           />
-          <span className="text-slate-500 font-medium">ถึงวันที่</span>
-          <input
-            type="date"
+          <span className="text-slate-500 font-medium">ถึงวันที่ (พ.ศ.)</span>
+          <ThaiDateInput
+            compact
             value={filters.endDate}
-            onChange={(e) => setFilters((prev) => ({ ...prev, endDate: e.target.value }))}
-            className="h-8.5 px-3 border border-slate-200 rounded-lg bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600 font-mono"
+            onChange={(iso) => setFilters((prev) => ({ ...prev, endDate: iso }))}
           />
         </div>
       )}

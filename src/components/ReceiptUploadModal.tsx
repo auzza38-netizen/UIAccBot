@@ -41,10 +41,17 @@ import {
   Maximize2,
 } from 'lucide-react';
 import { Project, ExpenseCategory, Receipt, ReceiptItem, PDFPageBreakdown } from '../types';
-import { formatCurrency, formatThaiDate, computeBase64Hash } from '../utils/formatters';
+import { formatCurrency, formatThaiDate, computeBase64Hash, normalizeDateISO, getBangkokTodayISO } from '../utils/formatters';
 import { checkDuplicateReceipt } from '../services/dbService';
 import { runRealReceiptOcr } from '../services/ocrService';
-import { inspectPdfBase64, renderPdfPagesToImages } from '../utils/pdfHelper';
+import {
+  inspectPdfBase64,
+  getPdfPageCount,
+  renderPdfPagesToImages,
+  compressImageDataUrlForStorage,
+  PdfPasswordRequiredError,
+} from '../utils/pdfHelper';
+import { ThaiDateInput } from './ThaiDateInput';
 
 export interface BatchReceiptItem {
   id: string;
@@ -185,6 +192,13 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
   const [modelUsed, setModelUsed] = useState<string>('gemini-4-hydrogen');
   const [fallbackTriggered, setFallbackTriggered] = useState<boolean>(false);
   const [executionTimeMs, setExecutionTimeMs] = useState<number | null>(null);
+  const [pdfScanProgress, setPdfScanProgress] = useState<{
+    phase: 'rendering' | 'ocr';
+    current: number;
+    total: number;
+  } | null>(null);
+  const [pdfPassword, setPdfPassword] = useState<string>('');
+  const [needsPdfPassword, setNeedsPdfPassword] = useState<boolean>(false);
 
   // Duplicate warning state
   const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
@@ -248,6 +262,9 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     setTotalPagesRead(1);
     setPdfPages([]);
     setSelectedPageFilter('all');
+    setPdfScanProgress(null);
+    setPdfPassword('');
+    setNeedsPdfPassword(false);
 
     // Reset batch state
     setIsBatchMode(false);
@@ -311,7 +328,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     });
   };
 
-  // Optimize image size to prevent excessive payload and speed up AI extraction
+  // Optimize image size for sharp handwritten/receipt OCR (kept high-res for AI; compressed separately on Firestore save)
   const optimizeImageForOcr = async (file: File): Promise<string> => {
     if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
       return readFileAsBase64(file);
@@ -322,11 +339,11 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
       const url = URL.createObjectURL(file);
       img.onload = () => {
         URL.revokeObjectURL(url);
-        const maxDim = 1280;
+        const maxDim = 1850;
         let width = img.width;
         let height = img.height;
         const needsResize = width > maxDim || height > maxDim;
-        const needsCompress = file.size > 300 * 1024;
+        const needsCompress = file.size > 750 * 1024;
 
         if (!needsResize && !needsCompress) {
           readFileAsBase64(file).then(resolve);
@@ -350,7 +367,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
           ctx.fillStyle = '#FFFFFF';
           ctx.fillRect(0, 0, width, height);
           ctx.drawImage(img, 0, 0, width, height);
-          resolve(canvas.toDataURL('image/jpeg', 0.8));
+          resolve(canvas.toDataURL('image/jpeg', 0.9));
         } else {
           readFileAsBase64(file).then(resolve);
         }
@@ -406,7 +423,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     }
   };
 
-  // Handle batch files or folder selection
+  // Handle batch files or folder selection (auto-expands multi-page PDFs into 1 item per page)
   const handleBatchFiles = async (files: File[]) => {
     const valid = filterValidFiles(files);
     if (valid.length === 0) {
@@ -415,7 +432,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     }
 
     if (valid.length === 1 && !isBatchMode) {
-      // Exactly 1 file selected, process as single
+      // Exactly 1 file selected, process in single mode (auto-splits multi-page PDFs per page during AI OCR)
       await handleSingleFile(valid[0]);
       return;
     }
@@ -427,16 +444,51 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     const newItems: BatchReceiptItem[] = [];
     for (let i = 0; i < valid.length; i++) {
       const f = valid[i];
+      const isPdf = f.type.includes('pdf') || f.name.toLowerCase().endsWith('.pdf');
       try {
         const b64 = await optimizeImageForOcr(f);
+
+        if (isPdf) {
+          const inspection = inspectPdfBase64(b64);
+          if (inspection.valid) {
+            try {
+              const pageCount = await getPdfPageCount(b64);
+              const renderedPages = await renderPdfPagesToImages(b64, {
+                maxPages: Math.min(pageCount, 30),
+                maxDim: 1850,
+                quality: 0.9,
+              });
+              for (const pg of renderedPages) {
+                const h = await computeBase64Hash(pg.base64DataUrl);
+                newItems.push({
+                  id: `batch_${Date.now()}_${i}_p${pg.pageNumber}_${Math.random().toString(36).substring(2, 5)}`,
+                  file: f,
+                  fileName: pageCount > 1 ? `${f.name} (หน้า ${pg.pageNumber}/${pageCount})` : f.name,
+                  fileSize: Math.round(pg.base64DataUrl.length * 0.75),
+                  mimeType: 'image/jpeg',
+                  isPdf: false,
+                  base64: pg.base64DataUrl,
+                  hash: h,
+                  status: 'pending',
+                  projectId: projectId || (projects[0]?.projectId || ''),
+                  categoryId: categoryId || 'cat-other',
+                });
+              }
+              continue;
+            } catch {
+              // Fallback to raw PDF entry if client rendering throws (e.g. password protected)
+            }
+          }
+        }
+
         const h = await computeBase64Hash(b64);
         newItems.push({
           id: 'batch_' + Date.now() + '_' + i + '_' + Math.random().toString(36).substring(2, 5),
           file: f,
           fileName: f.name,
           fileSize: f.size,
-          mimeType: f.type || (f.name.endsWith('.pdf') ? 'application/pdf' : 'image/jpeg'),
-          isPdf: f.type.includes('pdf') || f.name.endsWith('.pdf'),
+          mimeType: f.type || (isPdf ? 'application/pdf' : 'image/jpeg'),
+          isPdf,
           base64: b64,
           hash: h,
           status: 'pending',
@@ -490,11 +542,24 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     }
   };
 
-  // Helper to run Receipt OCR with automatic PDF validation and client-side page rendering fallback
+  // Helper to match suggestedCategory from AI to local categoryId
+  const resolveCategoryIdFromAi = (suggested?: string, fallbackId?: string): string => {
+    if (suggested) {
+      const s = suggested.trim();
+      const exact = categories.find((c) => c.categoryName === s);
+      if (exact) return exact.categoryId;
+      const partial = categories.find((c) => c.categoryName.includes(s) || s.includes(c.categoryName));
+      if (partial) return partial.categoryId;
+    }
+    return fallbackId || categoryId || 'cat-other';
+  };
+
+  // Helper to run Receipt OCR with automatic PDF validation and client-side page rendering fallback (1-page)
   const runReceiptOcrWithPdfFallback = async (
     base64: string,
     mimeType: string,
-    fileName?: string
+    fileName?: string,
+    passwordOverride?: string
   ) => {
     const isPdf =
       mimeType === 'application/pdf' || (fileName || '').toLowerCase().endsWith('.pdf');
@@ -505,8 +570,13 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
       if (!inspection.valid) {
         throw new Error(inspection.reason || 'ไฟล์ PDF ว่างเปล่าหรือเสียหาย');
       }
-      if (inspection.isEncrypted) {
-        const pages = await renderPdfPagesToImages(base64, { maxPages: 1, maxDim: 1400 });
+      if (inspection.isEncrypted || base64.length > 3_500_000) {
+        const pages = await renderPdfPagesToImages(base64, {
+          password: passwordOverride || undefined,
+          maxPages: 1,
+          maxDim: 1850,
+          quality: 0.9,
+        });
         return runRealReceiptOcr({
           imageBase64: pages[0].base64DataUrl,
           fileName: fileName ? `${fileName} (page 1)` : undefined,
@@ -525,8 +595,13 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
       });
     } catch (err: any) {
       const msg = String(err?.message || '');
-      if (isPdf && /empty|corrupted|malformed|เข้ารหัส|รหัสผ่าน|INVALID_ARGUMENT/i.test(msg)) {
-        const pages = await renderPdfPagesToImages(base64, { maxPages: 1, maxDim: 1400 });
+      if (isPdf && /empty|corrupted|malformed|เข้ารหัส|รหัสผ่าน|INVALID_ARGUMENT|TIMEOUT|504/i.test(msg)) {
+        const pages = await renderPdfPagesToImages(base64, {
+          password: passwordOverride || undefined,
+          maxPages: 1,
+          maxDim: 1850,
+          quality: 0.9,
+        });
         return runRealReceiptOcr({
           imageBase64: pages[0].base64DataUrl,
           fileName: fileName ? `${fileName} (page 1)` : undefined,
@@ -538,14 +613,221 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     }
   };
 
-  // Run Real Server-Side Gemini Vision OCR (Single Mode)
-  const runAiOcr = async (base64: string, mimeType: string, hash: string) => {
+  // Run Real Server-Side Gemini Vision OCR (Single Mode - automatically splits & OCRs multi-page PDFs page by page!)
+  const runAiOcr = async (base64: string, mimeType: string, hash: string, passwordOverride?: string) => {
     setIsProcessingAI(true);
     setOcrError(null);
     setReviewReasons([]);
+    setNeedsPdfPassword(false);
+    setPdfScanProgress(null);
+
+    const isPdf =
+      mimeType === 'application/pdf' ||
+      base64.startsWith('data:application/pdf') ||
+      (imageFile?.name || '').toLowerCase().endsWith('.pdf');
+    const categoryNames = categories.map((c) => c.categoryName);
 
     try {
-      const result = await runReceiptOcrWithPdfFallback(base64, mimeType, imageFile?.name);
+      if (isPdf) {
+        const inspection = inspectPdfBase64(base64);
+        if (!inspection.valid) {
+          throw new Error(inspection.reason || 'ไฟล์ PDF ว่างเปล่าหรือเสียหาย');
+        }
+
+        let pageCount = 1;
+        try {
+          pageCount = await getPdfPageCount(base64, passwordOverride || pdfPassword || undefined);
+        } catch (pdfErr: any) {
+          if (pdfErr instanceof PdfPasswordRequiredError || pdfErr?.name === 'PdfPasswordRequiredError') {
+            setNeedsPdfPassword(true);
+            throw new Error(pdfErr.message);
+          }
+          throw pdfErr;
+        }
+
+        // MULTI-PAGE PDF (e.g. 10 bills in 1 PDF): Render each page cleanly & OCR each page independently!
+        if (pageCount > 1) {
+          const maxPagesToRead = Math.min(pageCount, 30);
+          setPdfScanProgress({ phase: 'rendering', current: 0, total: maxPagesToRead });
+
+          const renderedPages = await renderPdfPagesToImages(base64, {
+            password: passwordOverride || pdfPassword || undefined,
+            maxPages: maxPagesToRead,
+            maxDim: 1850,
+            quality: 0.9,
+            onPageRendered: (curr, tot) => {
+              setPdfScanProgress({ phase: 'rendering', current: curr, total: tot });
+            },
+          });
+
+          setPdfScanProgress({ phase: 'ocr', current: 0, total: renderedPages.length });
+          const startedAt = Date.now();
+          const pageResults: PDFPageBreakdown[] = new Array(renderedPages.length);
+          let completedOcr = 0;
+          let lastModelUsed = 'gemini-4-hydrogen';
+          let anyFallback = false;
+
+          // Process 2 pages concurrently so 10 bills complete rapidly & never contaminate each other
+          const CONCURRENCY = 2;
+          for (let start = 0; start < renderedPages.length; start += CONCURRENCY) {
+            const chunk = renderedPages.slice(start, start + CONCURRENCY);
+            await Promise.all(
+              chunk.map(async (pg, offset) => {
+                const idx = start + offset;
+                try {
+                  const res = await runRealReceiptOcr({
+                    imageBase64: pg.base64DataUrl,
+                    fileName: `${imageFile?.name || 'receipt.pdf'} - หน้า ${pg.pageNumber}`,
+                    mimeType: 'image/jpeg',
+                    categoryNames,
+                  });
+                  if (res?.modelUsed) lastModelUsed = res.modelUsed;
+                  if (res?.fallbackTriggered) anyFallback = true;
+                  const d = res?.data || {};
+                  const pageItems: ReceiptItem[] = Array.isArray(d.items)
+                    ? d.items.map((it: any) => ({
+                        itemName: it.itemName || 'รายการ',
+                        quantity: Number(it.quantity) || 1,
+                        unitPrice: Number(it.unitPrice) || Number(it.amount) || 0,
+                        amount: Number(it.amount) || 0,
+                        pageNumber: pg.pageNumber,
+                      }))
+                    : [];
+
+                  pageResults[idx] = {
+                    pageNumber: pg.pageNumber,
+                    pageTitle: `หน้าที่ ${pg.pageNumber}`,
+                    documentType: d.documentType || 'receipt',
+                    receiptNumber: d.receiptNumber || '',
+                    vendorName: d.vendorName || 'ไม่ระบุชื่อร้าน',
+                    vendorTaxId: d.vendorTaxId || '',
+                    vendorAddress: d.vendorAddress || '',
+                    customerName: d.customerName || '',
+                    customerTaxId: d.customerTaxId || '',
+                    customerAddress: d.customerAddress || '',
+                    documentDate: normalizeDateISO(d.documentDate) || getBangkokTodayISO(),
+                    paymentMethod: d.paymentMethod || 'เงินสด',
+                    suggestedCategory: d.suggestedCategory || '',
+                    categoryId: resolveCategoryIdFromAi(d.suggestedCategory),
+                    subtotal: Number(d.subtotal) || 0,
+                    vatAmount: Number(d.vatAmount) || 0,
+                    withholdingTax: Number(d.withholdingTax) || 0,
+                    discount: Number(d.discount) || 0,
+                    grandTotal: Number(d.grandTotal) || 0,
+                    ocrNotes: d.ocrNotes || '',
+                    needsReview: Boolean(d.needsReview),
+                    reviewReasons: Array.isArray(d.reviewReasons) ? d.reviewReasons : [],
+                    pageImageUrl: pg.base64DataUrl,
+                    items: pageItems,
+                  };
+                } catch (err: any) {
+                  pageResults[idx] = {
+                    pageNumber: pg.pageNumber,
+                    pageTitle: `หน้าที่ ${pg.pageNumber}`,
+                    documentType: 'receipt',
+                    receiptNumber: '',
+                    vendorName: `หน้าที่ ${pg.pageNumber} (อ่านไม่สำเร็จ)`,
+                    vendorTaxId: '',
+                    vendorAddress: '',
+                    customerName: '',
+                    customerTaxId: '',
+                    customerAddress: '',
+                    documentDate: getBangkokTodayISO(),
+                    paymentMethod: 'เงินสด',
+                    categoryId: categoryId || 'cat-other',
+                    subtotal: 0,
+                    vatAmount: 0,
+                    withholdingTax: 0,
+                    discount: 0,
+                    grandTotal: 0,
+                    needsReview: true,
+                    reviewReasons: [err?.message || 'ไม่สามารถอ่านหน้านี้ได้ กรุณาตรวจสอบและกรอกเพิ่ม'],
+                    pageImageUrl: pg.base64DataUrl,
+                    items: [],
+                  };
+                } finally {
+                  completedOcr++;
+                  setPdfScanProgress({
+                    phase: 'ocr',
+                    current: completedOcr,
+                    total: renderedPages.length,
+                  });
+                }
+              })
+            );
+            if (start + CONCURRENCY < renderedPages.length) {
+              await new Promise((r) => setTimeout(r, 250));
+            }
+          }
+
+          setModelUsed(lastModelUsed);
+          setFallbackTriggered(anyFallback);
+          setExecutionTimeMs(Date.now() - startedAt);
+          setPdfPages(pageResults);
+          setTotalPagesRead(pageResults.length);
+
+          const allItems = pageResults.flatMap((p) => p.items || []);
+          setItems(allItems);
+
+          // Populate main form with Page 1 header & aggregated totals (for single combined save),
+          // while keeping each page's exact independent data in pdfPages for split/batch!
+          const first = pageResults[0];
+          if (first) {
+            setDocumentType(first.documentType || 'receipt');
+            if (first.documentDate) setDocumentDate(first.documentDate);
+            setReceiptNumber(first.receiptNumber || '');
+            setVendorName(first.vendorName || '');
+            setVendorTaxId(first.vendorTaxId || '');
+            setVendorAddress(first.vendorAddress || '');
+            setCustomerName(first.customerName || '');
+            setCustomerTaxId(first.customerTaxId || '');
+            setCustomerAddress(first.customerAddress || '');
+            if (first.paymentMethod) setPaymentMethod(first.paymentMethod);
+            if (first.categoryId) setCategoryId(first.categoryId);
+          }
+
+          const totalSub = Math.round(pageResults.reduce((s, p) => s + (p.subtotal || 0), 0) * 100) / 100;
+          const totalVat = Math.round(pageResults.reduce((s, p) => s + (p.vatAmount || 0), 0) * 100) / 100;
+          const totalWht = Math.round(pageResults.reduce((s, p) => s + (p.withholdingTax || 0), 0) * 100) / 100;
+          const totalDisc = Math.round(pageResults.reduce((s, p) => s + (p.discount || 0), 0) * 100) / 100;
+          const totalGrand = Math.round(pageResults.reduce((s, p) => s + (p.grandTotal || 0), 0) * 100) / 100;
+
+          setSubtotal(totalSub);
+          setVatAmount(totalVat);
+          setWithholdingTax(totalWht);
+          setDiscount(totalDisc);
+          setGrandTotal(totalGrand);
+          setSelectedPageFilter('all');
+
+          const pagesNeedingReview = pageResults.filter((p) => p.needsReview);
+          setNeedsReview(pagesNeedingReview.length > 0);
+          setReviewReasons(
+            pagesNeedingReview.map(
+              (p) => `หน้า ${p.pageNumber}: ${(p.reviewReasons || ['กรุณาตรวจสอบ']).join(', ')}`
+            )
+          );
+          setOcrNotes(
+            `สแกนแยกอิสระทีละหน้าครบทั้ง ${pageResults.length} หน้า (${pageResults.filter((p) => (p.grandTotal || 0) > 0).length} หน้ามียอดเงินครบถ้วน)`
+          );
+
+          await checkForDuplicates(
+            hash,
+            first?.vendorName || '',
+            first?.documentDate || '',
+            first?.receiptNumber || '',
+            first?.grandTotal || 0
+          );
+          return;
+        }
+      }
+
+      // Single-page PDF or Image flow
+      const result = await runReceiptOcrWithPdfFallback(
+        base64,
+        mimeType,
+        imageFile?.name,
+        passwordOverride || pdfPassword || undefined
+      );
 
       if (!result || !result.success) {
         throw new Error('OCR processing failed');
@@ -557,9 +839,8 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
 
       const d = result.data;
 
-      // Populate extracted fields (cleanly clear stale optional values on rescan)
       setDocumentType(d.documentType || 'receipt');
-      if (d.documentDate) setDocumentDate(d.documentDate);
+      if (d.documentDate) setDocumentDate(normalizeDateISO(d.documentDate) || d.documentDate);
       setReceiptNumber(d.receiptNumber || '');
       setVendorName(d.vendorName || '');
       setVendorTaxId(d.vendorTaxId || '');
@@ -597,13 +878,10 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
         setReviewReasons([]);
       }
 
-      // Match suggested category
       if (d.suggestedCategory) {
-        const found = categories.find((c) => c.categoryName.includes(d.suggestedCategory));
-        if (found) setCategoryId(found.categoryId);
+        setCategoryId(resolveCategoryIdFromAi(d.suggestedCategory));
       }
 
-      // Check duplicates with extracted info
       await checkForDuplicates(
         hash,
         d.vendorName || '',
@@ -613,9 +891,13 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
       );
     } catch (err: any) {
       console.error('OCR Error:', err);
+      if (err instanceof PdfPasswordRequiredError || err?.name === 'PdfPasswordRequiredError') {
+        setNeedsPdfPassword(true);
+      }
       setOcrError(err.message || 'ไม่สามารถประมวลผลด้วย AI ได้ กรุณากรอกข้อมูลด้วยตนเอง');
     } finally {
       setIsProcessingAI(false);
+      setPdfScanProgress(null);
     }
   };
 
@@ -700,7 +982,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     }
   };
 
-  // Run Batch OCR across all pending/failed items or a specific item
+  // Run Batch OCR across pending/failed items with concurrency 2
   const startBatchOCR = async (retryOnlyId?: string) => {
     if (batchItems.length === 0 || isBatchProcessing) return;
     setIsBatchProcessing(true);
@@ -715,36 +997,119 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     }
 
     let processedCount = 0;
+    const CONCURRENCY = 2;
 
-    for (const item of itemsToProcess) {
+    for (let start = 0; start < itemsToProcess.length; start += CONCURRENCY) {
+      const chunk = itemsToProcess.slice(start, start + CONCURRENCY);
+      const chunkIds = new Set(chunk.map((c) => c.id));
+
       setBatchProgress({
-        current: processedCount + 1,
+        current: Math.min(processedCount + 1, itemsToProcess.length),
         total: itemsToProcess.length,
-        currentFileName: item.fileName,
+        currentFileName: chunk.map((c) => c.fileName).join(', '),
       });
 
-      // Update item state to 'processing'
       setBatchItems((prev) =>
-        prev.map((it) => (it.id === item.id ? { ...it, status: 'processing', errorMessage: undefined } : it))
+        prev.map((it) => (chunkIds.has(it.id) ? { ...it, status: 'processing', errorMessage: undefined } : it))
       );
 
-      // Process with OCR
-      const updatedItem = await processBatchItemOCR(item);
-
-      // Update state with result
-      setBatchItems((prev) =>
-        prev.map((it) => (it.id === item.id ? updatedItem : it))
+      await Promise.all(
+        chunk.map(async (item) => {
+          const updatedItem = await processBatchItemOCR(item);
+          setBatchItems((prev) =>
+            prev.map((it) => (it.id === item.id ? updatedItem : it))
+          );
+          processedCount++;
+          setBatchProgress({
+            current: processedCount,
+            total: itemsToProcess.length,
+            currentFileName: item.fileName,
+          });
+        })
       );
 
-      processedCount++;
-
-      // Small throttle pause between multiple items to respect API rate limits
-      if (processedCount < itemsToProcess.length) {
-        await new Promise((resolve) => setTimeout(resolve, 800));
+      if (start + CONCURRENCY < itemsToProcess.length) {
+        await new Promise((resolve) => setTimeout(resolve, 300));
       }
     }
 
     setIsBatchProcessing(false);
+  };
+
+  // Convert scanned Multi-Page PDF pages into individual Batch items for side-by-side review & saving
+  const convertMultiPagePdfToBatch = async () => {
+    if (pdfPages.length <= 1) return;
+    const baseName = imageFile?.name || 'receipt.pdf';
+    const newBatch: BatchReceiptItem[] = [];
+
+    for (let i = 0; i < pdfPages.length; i++) {
+      const p = pdfPages[i];
+      const pageImg = p.pageImageUrl || imageBase64;
+      const pageHash = pageImg ? await computeBase64Hash(pageImg) : `${imageHash}_p${p.pageNumber}`;
+      const pageItems = (p.items && p.items.length > 0)
+        ? p.items
+        : items.filter((it) => (it.pageNumber || 1) === p.pageNumber);
+
+      const dupCheck = await checkDuplicateReceipt(
+        null,
+        p.vendorName || '',
+        p.documentDate || '',
+        p.receiptNumber || '',
+        p.grandTotal || 0,
+        pageHash,
+        receipts
+      );
+
+      const status: BatchReceiptItem['status'] = dupCheck.isDuplicate
+        ? 'duplicate'
+        : p.needsReview
+        ? 'needs_review'
+        : 'completed';
+
+      newBatch.push({
+        id: `pdfpage_${Date.now()}_${p.pageNumber}_${Math.random().toString(36).substring(2, 5)}`,
+        file: imageFile || new File([], `${baseName}_p${p.pageNumber}.jpg`),
+        fileName: `${baseName} (หน้า ${p.pageNumber}/${pdfPages.length})`,
+        fileSize: Math.round((pageImg?.length || 0) * 0.75),
+        mimeType: pageImg?.startsWith('data:image/') ? 'image/jpeg' : (imageFile?.type || 'application/pdf'),
+        isPdf: !pageImg?.startsWith('data:image/'),
+        base64: pageImg,
+        hash: pageHash,
+        status,
+        duplicateReason: dupCheck.reason,
+        projectId: projectId || (projects[0]?.projectId || ''),
+        categoryId: p.categoryId || categoryId || 'cat-other',
+        extracted: {
+          documentType: p.documentType || 'receipt',
+          documentDate: p.documentDate || getBangkokTodayISO(),
+          receiptNumber: p.receiptNumber || '',
+          vendorName: p.vendorName || 'ไม่ระบุชื่อร้าน',
+          vendorTaxId: p.vendorTaxId || '',
+          vendorAddress: p.vendorAddress || '',
+          customerName: p.customerName || '',
+          customerTaxId: p.customerTaxId || '',
+          customerAddress: p.customerAddress || '',
+          subtotal: p.subtotal ?? 0,
+          vatAmount: p.vatAmount ?? 0,
+          withholdingTax: p.withholdingTax ?? 0,
+          discount: p.discount ?? 0,
+          grandTotal: p.grandTotal ?? 0,
+          currency: currency || 'THB',
+          paymentMethod: p.paymentMethod || 'เงินสด',
+          categoryId: p.categoryId || categoryId || 'cat-other',
+          items: pageItems,
+          ocrNotes: p.ocrNotes || `แยกจากไฟล์ ${baseName} หน้าที่ ${p.pageNumber}/${pdfPages.length}`,
+          totalPagesRead: 1,
+          needsReview: Boolean(p.needsReview),
+          reviewReasons: p.reviewReasons || [],
+          modelUsed,
+        },
+      });
+    }
+
+    setBatchItems(newBatch);
+    setIsBatchMode(true);
+    setBatchViewMode('gallery');
   };
 
   // Save all completed/reviewed receipts from batch
@@ -768,12 +1133,13 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
       for (const item of readyItems) {
         const ext = item.extracted;
         const finalGrandTotal = Number(ext?.grandTotal || 0);
+        const safeStorageImg = await compressImageDataUrlForStorage(item.base64, 390000);
 
         const receiptData: Partial<Receipt> = {
           projectId: item.projectId || projectId || (projects[0]?.projectId || ''),
           categoryId: ext?.categoryId || item.categoryId || 'cat-other',
           documentType: ext?.documentType || 'receipt',
-          documentDate: ext?.documentDate || new Date().toISOString().slice(0, 10),
+          documentDate: ext?.documentDate || getBangkokTodayISO(),
           receiptNumber: ext?.receiptNumber || '',
           vendorName: ext?.vendorName || item.fileName,
           vendorTaxId: ext?.vendorTaxId || '',
@@ -788,7 +1154,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
           grandTotal: finalGrandTotal,
           currency: ext?.currency || 'THB',
           paymentMethod: ext?.paymentMethod || 'เงินสด',
-          receiptImageUrl: item.base64,
+          receiptImageUrl: safeStorageImg,
           imageHash: item.hash,
           ocrStatus: isConfidential ? 'skipped' : ext ? 'completed' : 'failed',
           verificationStatus: ext?.needsReview ? 'needs_review' : 'verified',
@@ -904,11 +1270,12 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
 
     setIsSaving(true);
     try {
+      const safeStorageImg = await compressImageDataUrlForStorage(imageBase64, 390000);
       const receiptData: Partial<Receipt> = {
         projectId,
         categoryId: categoryId || 'cat-other',
         documentType,
-        documentDate: documentDate || new Date().toISOString().slice(0, 10),
+        documentDate: documentDate || getBangkokTodayISO(),
         receiptNumber: receiptNumber.trim(),
         vendorName: vendorName.trim() || 'ไม่ระบุชื่อร้าน',
         vendorTaxId: vendorTaxId.trim(),
@@ -923,7 +1290,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
         grandTotal: finalGrandTotal,
         currency,
         paymentMethod,
-        receiptImageUrl: imageBase64,
+        receiptImageUrl: safeStorageImg,
         imageHash,
         ocrStatus: isConfidential ? 'skipped' : ocrError ? 'failed' : 'completed',
         verificationStatus: isDraft ? 'draft' : needsReview ? 'needs_review' : 'verified',
@@ -946,7 +1313,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     }
   };
 
-  // Split Multi-page PDF into separate receipts per page
+  // Split Multi-page PDF into separate receipts per page (using each page's independent OCR fields & single-page image!)
   const handleSplitSavePdfPages = async () => {
     if (!projectId) {
       alert('กรุณาเลือกโครงการ');
@@ -975,39 +1342,52 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
 
     try {
       for (const p of pagesToSplit) {
-        const pageItems = items.filter((it) => (it.pageNumber || 1) === p.pageNumber);
-        const pageSubtotal = p.subtotal || pageItems.reduce((sum, it) => sum + (it.amount || 0), 0);
-        const pageVat = p.vatAmount || 0;
-        const pageGrandTotal = p.grandTotal || (pageSubtotal + pageVat);
-        const pageReceiptNumber = p.receiptNumber || (receiptNumber ? `${receiptNumber}-P${p.pageNumber}` : `P${p.pageNumber}`);
+        const pageItems = (p.items && p.items.length > 0)
+          ? p.items
+          : items.filter((it) => (it.pageNumber || 1) === p.pageNumber);
+        const pageSubtotal = p.subtotal ?? pageItems.reduce((sum, it) => sum + (it.amount || 0), 0);
+        const pageVat = p.vatAmount ?? 0;
+        const pageWht = p.withholdingTax ?? 0;
+        const pageDisc = p.discount ?? 0;
+        const pageGrandTotal = p.grandTotal && p.grandTotal > 0
+          ? p.grandTotal
+          : Math.max(0, pageSubtotal + pageVat - pageWht - pageDisc);
+        const pageReceiptNumber = (p.receiptNumber || '').trim() || `P${p.pageNumber}`;
+        const pageSourceImg = p.pageImageUrl || imageBase64;
+        const safeStorageImg = await compressImageDataUrlForStorage(pageSourceImg, 390000);
+        const pageHash = p.pageImageUrl
+          ? await computeBase64Hash(p.pageImageUrl)
+          : `${imageHash}_p${p.pageNumber}`;
 
         const receiptData: Partial<Receipt> = {
           projectId,
-          categoryId: categoryId || 'cat-other',
-          documentType,
-          documentDate: p.documentDate || documentDate || new Date().toISOString().slice(0, 10),
+          categoryId: p.categoryId || categoryId || 'cat-other',
+          documentType: p.documentType || 'receipt',
+          documentDate: p.documentDate || documentDate || getBangkokTodayISO(),
           receiptNumber: pageReceiptNumber,
-          vendorName: p.vendorName || vendorName.trim() || 'ไม่ระบุชื่อร้าน',
-          vendorTaxId: p.vendorTaxId || vendorTaxId.trim(),
-          vendorAddress: p.vendorAddress || vendorAddress.trim(),
-          customerName: p.customerName || customerName.trim(),
-          customerTaxId: p.customerTaxId || customerTaxId.trim(),
-          customerAddress: p.customerAddress || customerAddress.trim(),
+          vendorName: (p.vendorName || '').trim() || `ไม่ระบุชื่อร้าน (หน้า ${p.pageNumber})`,
+          vendorTaxId: (p.vendorTaxId || '').trim(),
+          vendorAddress: (p.vendorAddress || '').trim(),
+          customerName: (p.customerName || '').trim(),
+          customerTaxId: (p.customerTaxId || '').trim(),
+          customerAddress: (p.customerAddress || '').trim(),
           subtotal: pageSubtotal,
           vatAmount: pageVat,
-          withholdingTax: 0,
-          discount: 0,
-          grandTotal: pageGrandTotal > 0 ? pageGrandTotal : ((Number(grandTotal) || 0) / pagesToSplit.length),
+          withholdingTax: pageWht,
+          discount: pageDisc,
+          grandTotal: pageGrandTotal,
           currency,
-          paymentMethod,
-          receiptImageUrl: imageBase64,
-          imageHash: `${imageHash}_p${p.pageNumber}`,
+          paymentMethod: p.paymentMethod || 'เงินสด',
+          receiptImageUrl: safeStorageImg,
+          imageHash: pageHash,
           ocrStatus: 'completed',
-          verificationStatus: 'verified',
+          verificationStatus: p.needsReview ? 'needs_review' : 'verified',
           approvalStatus: 'pending',
           isConfidential,
-          notes: `[แยกจาก PDF หน้า ${p.pageNumber}/${pagesToSplit.length}] ${notes.trim()}`.trim(),
-          items: pageItems.length > 0 ? pageItems : [{ itemName: `รายการตามใบเสร็จหน้าที่ ${p.pageNumber}`, quantity: 1, unitPrice: pageGrandTotal, amount: pageGrandTotal, pageNumber: p.pageNumber }],
+          notes: `[แยกจาก PDF หน้า ${p.pageNumber}/${pagesToSplit.length}] ${(p.ocrNotes || notes).trim()}`.trim(),
+          items: pageItems.length > 0
+            ? pageItems
+            : [{ itemName: `รายการตามใบเสร็จหน้าที่ ${p.pageNumber}`, quantity: 1, unitPrice: pageGrandTotal, amount: pageGrandTotal, pageNumber: p.pageNumber }],
           totalPages: 1,
         };
 
@@ -1016,7 +1396,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
         savedCount++;
       }
 
-      alert(`แยกและบันทึกใบเสร็จสำเร็จทั้งหมด ${savedCount} รายการ (แยกตามแต่ละหน้าของ PDF)!`);
+      alert(`แยกและบันทึกใบเสร็จสำเร็จทั้งหมด ${savedCount} รายการ (แยกข้อมูลและภาพตามแต่ละหน้าของ PDF)!`);
       if (firstId) onSuccess(firstId);
       handleReset();
       onClose();
@@ -1353,7 +1733,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                                 {ext.vendorName || 'ไม่ระบุชื่อร้าน'}
                               </div>
                               <div className="flex items-center justify-between text-slate-500 text-[10px]">
-                                <span>{ext.documentDate || '-'}</span>
+                                <span>{ext.documentDate ? formatThaiDate(ext.documentDate) : '-'}</span>
                                 <span className="font-mono font-bold text-teal-800 text-[11px]">
                                   {formatCurrency(Number(ext.grandTotal) || 0)}
                                 </span>
@@ -1516,7 +1896,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                                 {ext?.vendorName || '-'}
                               </td>
                               <td className="px-3 py-2 text-slate-600 font-mono text-[11px]">
-                                {ext?.documentDate || '-'}
+                                {ext?.documentDate ? formatThaiDate(ext.documentDate) : '-'}
                               </td>
                               <td className="px-3 py-2 text-slate-600 font-mono text-[11px] truncate max-w-[100px]">
                                 {ext?.receiptNumber || '-'}
@@ -1725,12 +2105,10 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
 
                           <div className="grid grid-cols-2 gap-2">
                             <div>
-                              <label className="block text-[11px] font-semibold text-slate-600 mb-1">วันที่</label>
-                              <input
-                                type="date"
+                              <label className="block text-[11px] font-semibold text-slate-600 mb-1">วันที่ (พ.ศ.)</label>
+                              <ThaiDateInput
                                 value={batchItems[editingBatchItemIndex].extracted?.documentDate || ''}
-                                onChange={(e) => {
-                                  const v = e.target.value;
+                                onChange={(v) => {
                                   setBatchItems((prev) =>
                                     prev.map((it, i) =>
                                       i === editingBatchItemIndex
@@ -1745,7 +2123,6 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                                     )
                                   );
                                 }}
-                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg font-mono"
                               />
                             </div>
                             <div>
@@ -2065,17 +2442,33 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
 
                   {/* AI Processing Status */}
                   {isProcessingAI && (
-                    <div className="p-4 bg-teal-50 border border-teal-200 rounded-xl text-xs text-teal-900 flex items-center justify-center gap-3">
-                      <Loader2 className="w-5 h-5 text-teal-600 animate-spin" />
-                      <div>
-                        <p className="font-bold flex items-center gap-1.5">
-                          <Sparkles className="w-3.5 h-3.5 text-teal-600" />
-                          กำลังประมวลผลด้วย Gemini 3.1 Flash Lite OCR (Auto-Fallback Ready)...
-                        </p>
-                        <p className="text-teal-700 text-[11px]">
-                          ระบบกำลังอ่านข้อมูลทุกหน้า รวมรายการสินค้า แยกยอดก่อนภาษี VAT และตรวจยอดสุทธิ
-                        </p>
+                    <div className="p-4 bg-teal-50 border border-teal-200 rounded-xl text-xs text-teal-900 space-y-2">
+                      <div className="flex items-center justify-center gap-3">
+                        <Loader2 className="w-5 h-5 text-teal-600 animate-spin shrink-0" />
+                        <div>
+                          <p className="font-bold flex items-center gap-1.5">
+                            <Sparkles className="w-3.5 h-3.5 text-teal-600" />
+                            {pdfScanProgress
+                              ? pdfScanProgress.phase === 'rendering'
+                                ? `กำลังแยกหน้าเอกสาร PDF เป็นภาพ (${pdfScanProgress.current}/${pdfScanProgress.total})...`
+                                : `กำลังอ่านใบเสร็จแยกทีละหน้าด้วย Gemini Vision OCR (${pdfScanProgress.current}/${pdfScanProgress.total})...`
+                              : 'กำลังประมวลผลด้วย Gemini Vision OCR (Auto-Fallback Ready)...'}
+                          </p>
+                          <p className="text-teal-700 text-[11px]">
+                            {pdfScanProgress
+                              ? 'ระบบกำลังอ่านแต่ละหน้าแยกอิสระเพื่อให้ชื่อร้าน เลขที่บิล วันที่ และยอดเงินของทุกบิลถูกต้อง 100%'
+                              : 'ระบบกำลังอ่านข้อมูลทุกช่อง ตรวจลายมือ/บาทตัวอักษร แยกยอดก่อนภาษี VAT และตรวจยอดสุทธิ'}
+                          </p>
+                        </div>
                       </div>
+                      {pdfScanProgress && pdfScanProgress.total > 0 && (
+                        <div className="w-full bg-teal-200 rounded-full h-1.5 overflow-hidden">
+                          <div
+                            className="bg-teal-600 h-1.5 transition-all duration-300"
+                            style={{ width: `${Math.round((pdfScanProgress.current / pdfScanProgress.total) * 100)}%` }}
+                          />
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -2093,6 +2486,27 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                           </p>
                         </div>
                       </div>
+
+                      {needsPdfPassword && (
+                        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-rose-200/80">
+                          <Lock className="w-4 h-4 text-rose-600 shrink-0" />
+                          <input
+                            type="password"
+                            value={pdfPassword}
+                            onChange={(e) => setPdfPassword(e.target.value)}
+                            placeholder="กรอกรหัสผ่านไฟล์ PDF..."
+                            className="flex-1 min-w-[180px] px-3 py-1.5 bg-white border border-rose-300 rounded-lg text-xs text-slate-900"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => imageBase64 && imageFile && runAiOcr(imageBase64, imageFile.type, imageHash, pdfPassword)}
+                            disabled={isProcessingAI || !pdfPassword.trim()}
+                            className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold cursor-pointer"
+                          >
+                            ปลดล็อกและอ่านใหม่
+                          </button>
+                        </div>
+                      )}
 
                       <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-rose-200/80 justify-end">
                         <button
@@ -2117,23 +2531,33 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                             <FileStack className="w-5 h-5" />
                           </div>
                           <div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
                               <h3 className="text-sm font-bold text-slate-900">
                                 ตรวจพบเอกสาร PDF ทั้งหมด {totalPagesRead || pdfPages.length} หน้า
                               </h3>
                               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-100 text-blue-800 border border-blue-200">
-                                AI สแกนแยกหน้าครบถ้วน
+                                AI สแกนแยกอิสระทุกหน้า
                               </span>
                             </div>
                             <p className="text-xs text-slate-600 mt-0.5">
-                              ระบบสแกนอ่านและแยกรายการสินค้า/ยอดเงินตามแต่ละหน้าไว้ให้เรียบร้อยแล้ว
+                              ระบบสแกนอ่านข้อมูลและรูปภาพแยกทีละหน้าแล้ว สามารถแยกจัดการเป็นรายบิลหรือบันทึกแยกทุกหน้าได้ทันที
                             </p>
                           </div>
                         </div>
 
-                        {/* Split Action Button */}
+                        {/* Split & Batch Action Buttons */}
                         {totalPagesRead > 1 && (
-                          <div className="flex items-center gap-2 shrink-0">
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={convertMultiPagePdfToBatch}
+                              disabled={isSaving || isProcessingAI}
+                              className="flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-blue-50 border border-blue-300 disabled:opacity-50 text-blue-800 rounded-xl text-xs font-bold shadow-2xs cursor-pointer transition"
+                              title="เปิดดู/ตรวจแก้ไขทีละใบในโหมดนำเข้าเป็นชุด"
+                            >
+                              <Layers className="w-4 h-4 text-blue-600" />
+                              ตรวจแก้แยกเป็น {totalPagesRead} บิลในชุด
+                            </button>
                             <button
                               type="button"
                               onClick={handleSplitSavePdfPages}
@@ -2171,7 +2595,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                         {Array.from({ length: totalPagesRead || 1 }, (_, i) => {
                           const pNum = i + 1;
                           const pageData = pdfPages.find((p) => p.pageNumber === pNum);
-                          const pageItemsCount = items.filter((it) => (it.pageNumber || 1) === pNum).length;
+                          const pageItemsCount = pageData?.items?.length ?? items.filter((it) => (it.pageNumber || 1) === pNum).length;
                           const isSelected = selectedPageFilter === pNum;
 
                           return (
@@ -2199,57 +2623,110 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                         })}
                       </div>
 
-                      {/* Active Page Details Banner when a specific page is selected */}
-                      {selectedPageFilter !== 'all' && (
-                        <div className="bg-white border border-blue-200 rounded-xl p-3 text-xs flex flex-wrap items-center justify-between gap-3 shadow-2xs">
-                          <div className="flex flex-wrap items-center gap-4">
-                            <div>
-                              <span className="text-[10px] text-slate-400 block font-semibold">ร้านค้าประจำหน้า {selectedPageFilter}:</span>
-                              <span className="font-bold text-slate-800">
-                                {pdfPages.find((p) => p.pageNumber === selectedPageFilter)?.vendorName || vendorName || 'ตามฟอร์มหลัก'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] text-slate-400 block font-semibold">เลขที่บิลหน้า {selectedPageFilter}:</span>
-                              <span className="font-mono font-bold text-slate-800">
-                                {pdfPages.find((p) => p.pageNumber === selectedPageFilter)?.receiptNumber || (receiptNumber ? `${receiptNumber}-P${selectedPageFilter}` : `P${selectedPageFilter}`)}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] text-slate-400 block font-semibold">ยอดรวมเฉพาะหน้านี้:</span>
-                              <span className="font-mono font-bold text-blue-700">
-                                {formatCurrency(
-                                  pdfPages.find((p) => p.pageNumber === selectedPageFilter)?.grandTotal ||
-                                  items.filter((it) => (it.pageNumber || 1) === selectedPageFilter).reduce((sum, it) => sum + (it.amount || 0), 0)
-                                )} THB
-                              </span>
-                            </div>
+                      {/* Per-page summary table when viewing all pages on multi-page PDF */}
+                      {totalPagesRead > 1 && selectedPageFilter === 'all' && pdfPages.length > 1 && (
+                        <div className="bg-white border border-blue-200 rounded-xl overflow-hidden text-[11px]">
+                          <div className="px-3 py-1.5 bg-blue-50/70 border-b border-blue-100 font-bold text-blue-900 flex items-center justify-between">
+                            <span>สรุปบิลที่แยกอ่านได้แต่ละหน้า ({pdfPages.length} หน้า)</span>
+                            <span className="font-normal text-blue-700">คลิกที่แถวเพื่อดูภาพและรายละเอียดหน้านั้น</span>
                           </div>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const p = pdfPages.find((pg) => pg.pageNumber === selectedPageFilter);
-                              if (p) {
-                                if (p.vendorName) setVendorName(p.vendorName);
-                                if (p.vendorTaxId) setVendorTaxId(p.vendorTaxId);
-                                if (p.vendorAddress) setVendorAddress(p.vendorAddress);
-                                if (p.customerName) setCustomerName(p.customerName);
-                                if (p.customerTaxId) setCustomerTaxId(p.customerTaxId);
-                                if (p.customerAddress) setCustomerAddress(p.customerAddress);
-                                if (p.receiptNumber) setReceiptNumber(p.receiptNumber);
-                                if (p.documentDate) setDocumentDate(p.documentDate);
-                                if (p.grandTotal) setGrandTotal(p.grandTotal);
-                                if (p.subtotal) setSubtotal(p.subtotal);
-                                if (p.vatAmount) setVatAmount(p.vatAmount);
-                              }
-                            }}
-                            className="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg text-xs font-semibold cursor-pointer transition"
-                          >
-                            นำข้อมูลหน้านี้มากรอกในฟอร์มหลัก
-                          </button>
+                          <div className="max-h-40 overflow-y-auto divide-y divide-slate-100">
+                            {pdfPages.map((pg) => (
+                              <button
+                                key={pg.pageNumber}
+                                type="button"
+                                onClick={() => setSelectedPageFilter(pg.pageNumber)}
+                                className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-blue-50/60 transition cursor-pointer"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 font-mono font-bold shrink-0">
+                                    หน้า {pg.pageNumber}
+                                  </span>
+                                  <span className="font-semibold text-slate-800 truncate">
+                                    {pg.vendorName || 'ไม่ระบุชื่อร้าน'}
+                                  </span>
+                                  {pg.receiptNumber && (
+                                    <span className="text-slate-400 font-mono shrink-0">#{pg.receiptNumber}</span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-3 shrink-0 font-mono">
+                                  <span className="text-slate-500">
+                                    {pg.documentDate ? formatThaiDate(pg.documentDate) : '-'}
+                                  </span>
+                                  <span className="font-bold text-teal-800">
+                                    {formatCurrency(pg.grandTotal || 0)}
+                                  </span>
+                                </div>
+                              </button>
+                            ))}
+                          </div>
                         </div>
                       )}
+
+                      {/* Active Page Details Banner when a specific page is selected */}
+                      {selectedPageFilter !== 'all' && (() => {
+                        const activePage = pdfPages.find((p) => p.pageNumber === selectedPageFilter);
+                        return (
+                          <div className="bg-white border border-blue-200 rounded-xl p-3 text-xs flex flex-wrap items-center justify-between gap-3 shadow-2xs">
+                            <div className="flex flex-wrap items-center gap-4">
+                              <div>
+                                <span className="text-[10px] text-slate-400 block font-semibold">ร้านค้าประจำหน้า {selectedPageFilter}:</span>
+                                <span className="font-bold text-slate-800">
+                                  {activePage?.vendorName || 'ไม่ระบุชื่อร้าน'}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] text-slate-400 block font-semibold">เลขที่บิลหน้า {selectedPageFilter}:</span>
+                                <span className="font-mono font-bold text-slate-800">
+                                  {activePage?.receiptNumber || `P${selectedPageFilter}`}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] text-slate-400 block font-semibold">วันที่ (พ.ศ.):</span>
+                                <span className="font-mono font-bold text-slate-800">
+                                  {activePage?.documentDate ? formatThaiDate(activePage.documentDate) : '-'}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] text-slate-400 block font-semibold">ยอดรวมเฉพาะหน้านี้:</span>
+                                <span className="font-mono font-bold text-blue-700">
+                                  {formatCurrency(
+                                    activePage?.grandTotal ||
+                                    items.filter((it) => (it.pageNumber || 1) === selectedPageFilter).reduce((sum, it) => sum + (it.amount || 0), 0)
+                                  )} THB
+                                </span>
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (activePage) {
+                                  if (activePage.documentType) setDocumentType(activePage.documentType);
+                                  if (activePage.vendorName) setVendorName(activePage.vendorName);
+                                  setVendorTaxId(activePage.vendorTaxId || '');
+                                  setVendorAddress(activePage.vendorAddress || '');
+                                  setCustomerName(activePage.customerName || '');
+                                  setCustomerTaxId(activePage.customerTaxId || '');
+                                  setCustomerAddress(activePage.customerAddress || '');
+                                  setReceiptNumber(activePage.receiptNumber || '');
+                                  if (activePage.documentDate) setDocumentDate(activePage.documentDate);
+                                  if (activePage.paymentMethod) setPaymentMethod(activePage.paymentMethod);
+                                  if (activePage.categoryId) setCategoryId(activePage.categoryId);
+                                  if (activePage.grandTotal !== undefined) setGrandTotal(activePage.grandTotal);
+                                  if (activePage.subtotal !== undefined) setSubtotal(activePage.subtotal);
+                                  if (activePage.vatAmount !== undefined) setVatAmount(activePage.vatAmount);
+                                  if (activePage.withholdingTax !== undefined) setWithholdingTax(activePage.withholdingTax);
+                                  if (activePage.discount !== undefined) setDiscount(activePage.discount);
+                                }
+                              }}
+                              className="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg text-xs font-semibold cursor-pointer transition"
+                            >
+                              นำข้อมูลหน้านี้มากรอกในฟอร์มหลัก
+                            </button>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
 
@@ -2259,27 +2736,42 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                     {/* Left Column: Image / PDF Preview (5 cols) */}
                     <div className="lg:col-span-5 flex flex-col">
                       <div className="bg-slate-900 rounded-xl overflow-hidden flex items-center justify-center min-h-[320px] max-h-[520px] p-2 relative group">
-                        {imageBase64 ? (
-                          isCurrentFilePdf ? (
-                            <iframe
-                              src={imageBase64}
-                              title="PDF Preview"
-                              className="w-full h-[480px] rounded-lg bg-white border border-slate-700"
-                            />
-                          ) : (
+                        {(() => {
+                          const selectedPageImage =
+                            selectedPageFilter !== 'all'
+                              ? pdfPages.find((p) => p.pageNumber === selectedPageFilter)?.pageImageUrl
+                              : pdfPages.length > 1
+                              ? pdfPages[0]?.pageImageUrl
+                              : undefined;
+                          const displaySrc = selectedPageImage || imageBase64;
+                          const displayIsPdf = !selectedPageImage && isCurrentFilePdf;
+
+                          if (!displaySrc) {
+                            return (
+                              <div className="text-slate-400 text-xs flex flex-col items-center gap-2">
+                                <FileText className="w-8 h-8" />
+                                <span>ไม่มีภาพใบเสร็จ</span>
+                              </div>
+                            );
+                          }
+                          if (displayIsPdf) {
+                            return (
+                              <iframe
+                                src={displaySrc}
+                                title="PDF Preview"
+                                className="w-full h-[480px] rounded-lg bg-white border border-slate-700"
+                              />
+                            );
+                          }
+                          return (
                             <img
-                              src={imageBase64}
-                              alt="ภาพใบเสร็จ"
+                              src={displaySrc}
+                              alt={selectedPageFilter !== 'all' ? `ใบเสร็จหน้าที่ ${selectedPageFilter}` : 'ภาพใบเสร็จ'}
                               referrerPolicy="no-referrer"
                               className="max-h-[480px] w-auto max-w-full object-contain rounded-lg"
                             />
-                          )
-                        ) : (
-                          <div className="text-slate-400 text-xs flex flex-col items-center gap-2">
-                            <FileText className="w-8 h-8" />
-                            <span>ไม่มีภาพใบเสร็จ</span>
-                          </div>
-                        )}
+                          );
+                        })()}
                       </div>
 
                       {/* PDF Multi-page Banner */}
@@ -2423,16 +2915,15 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                             </select>
                           </div>
 
-                          {/* Document Date */}
+                          {/* Document Date (Thai พ.ศ.) */}
                           <div>
                             <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                              วันที่บนใบเสร็จ (สากล/พ.ศ.) <span className="text-red-500">*</span>
+                              วันที่บนใบเสร็จ (พ.ศ.) <span className="text-red-500">*</span>
                             </label>
-                            <input
-                              type="date"
+                            <ThaiDateInput
+                              required
                               value={documentDate}
-                              onChange={(e) => setDocumentDate(e.target.value)}
-                              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-slate-900 font-mono"
+                              onChange={(iso) => setDocumentDate(iso)}
                             />
                           </div>
 

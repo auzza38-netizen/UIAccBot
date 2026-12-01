@@ -61,62 +61,95 @@ export function formatCurrency(amount: number | string | null | undefined, inclu
   return includeSymbol ? `${formatted} ฿` : formatted;
 }
 
+const THAI_MONTH_MAP: Record<string, number> = {
+  'ม.ค.': 1, 'มกราคม': 1, 'มค': 1,
+  'ก.พ.': 2, 'กุมภาพันธ์': 2, 'กพ': 2,
+  'มี.ค.': 3, 'มีนาคม': 3, 'มีค': 3,
+  'เม.ย.': 4, 'เมษายน': 4, 'เมย': 4,
+  'พ.ค.': 5, 'พฤษภาคม': 5, 'พค': 5,
+  'มิ.ย.': 6, 'มิถุนายน': 6, 'มิย': 6,
+  'ก.ค.': 7, 'กรกฎาคม': 7, 'กค': 7,
+  'ส.ค.': 8, 'สิงหาคม': 8, 'สค': 8,
+  'ก.ย.': 9, 'กันยายน': 9, 'กย': 9,
+  'ต.ค.': 10, 'ตุลาคม': 10, 'ตค': 10,
+  'พ.ย.': 11, 'พฤศจิกายน': 11, 'พย': 11,
+  'ธ.ค.': 12, 'ธันวาคม': 12, 'ธค': 12,
+};
+
+export function toArabicDigits(input: string): string {
+  const thaiDigits = '๐๑๒๓๔๕๖๗๘๙';
+  return input.replace(/[๐-๙]/g, (ch) => String(thaiDigits.indexOf(ch)));
+}
+
+function normalizeAnyYearToGregorian(rawYear: number): number {
+  if (rawYear < 100) {
+    // 2-digit year: 50-99 assumed Buddhist Era (2550-2599 BE -> 2007-2056 CE), 00-49 assumed CE (2000-2049)
+    return rawYear >= 50 ? 2500 + rawYear - 543 : 2000 + rawYear;
+  }
+  if (rawYear >= 2400 && rawYear <= 2700) {
+    return rawYear - 543;
+  }
+  if (rawYear >= 2050 && rawYear <= 2099) {
+    // 2-digit BE year misparsed as 20xx (e.g. 69 -> 2069 -> 2026)
+    return rawYear - 43;
+  }
+  return rawYear;
+}
+
+function isValidIsoParts(year: number, month: number, day: number): boolean {
+  if (year < 1900 || year > 2150 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
+
 /**
  * Robustly normalizes various date formats to standard ISO YYYY-MM-DD (Gregorian).
- * Corrects Thai Buddhist Era years (2500-2650 -> 1957-2107) and 2-digit years (e.g. 67 -> 2024, or 2067 -> 2024).
+ * Corrects Thai Buddhist Era years (2400-2700), Thai month names/abbreviations, Thai digits, and 2-digit years.
  */
 export function normalizeDateISO(dateInput: string | null | undefined): string {
   if (!dateInput || typeof dateInput !== 'string') return '';
-  const trimmed = dateInput.trim();
+  const trimmed = toArabicDigits(dateInput).trim();
   if (!trimmed || trimmed === '-') return '';
 
-  // 1. Check YYYY-MM-DD
+  // 1. Check YYYY-MM-DD (or YYYY/MM/DD)
   const isoMatch = trimmed.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
   if (isoMatch) {
-    let year = parseInt(isoMatch[1], 10);
-    const month = String(parseInt(isoMatch[2], 10)).padStart(2, '0');
-    const day = String(parseInt(isoMatch[3], 10)).padStart(2, '0');
-
-    if (year >= 2500 && year <= 2650) {
-      year -= 543;
-    } else if (year >= 2060 && year <= 2085) {
-      // 2-digit BE year misparsed as 20xx (e.g. 67 -> 2067 -> 2024)
-      year -= 43;
+    const year = normalizeAnyYearToGregorian(parseInt(isoMatch[1], 10));
+    const monthNum = parseInt(isoMatch[2], 10);
+    const dayNum = parseInt(isoMatch[3], 10);
+    if (isValidIsoParts(year, monthNum, dayNum)) {
+      return `${year}-${String(monthNum).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
     }
-
-    return `${year}-${month}-${day}`;
   }
 
-  // 2. Check DD/MM/YYYY or DD-MM-YYYY
+  // 2. Check DD/MM/YYYY or DD-MM-YYYY or DD.MM.YY
   const dmyMatch = trimmed.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})/);
   if (dmyMatch) {
-    const day = String(parseInt(dmyMatch[1], 10)).padStart(2, '0');
-    const month = String(parseInt(dmyMatch[2], 10)).padStart(2, '0');
-    let year = parseInt(dmyMatch[3], 10);
-
-    if (year < 100) {
-      // 2-digit year (60-85 -> 2560-2585 BE -> 2017-2042 CE)
-      if (year >= 60 && year <= 85) {
-        year = 2500 + year - 543;
-      } else {
-        year = 2000 + year;
-      }
-    } else if (year >= 2500 && year <= 2650) {
-      year -= 543;
-    } else if (year >= 2060 && year <= 2085) {
-      year -= 43;
+    const dayNum = parseInt(dmyMatch[1], 10);
+    const monthNum = parseInt(dmyMatch[2], 10);
+    const year = normalizeAnyYearToGregorian(parseInt(dmyMatch[3], 10));
+    if (isValidIsoParts(year, monthNum, dayNum)) {
+      return `${year}-${String(monthNum).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
     }
-
-    return `${year}-${month}-${day}`;
   }
 
-  // 3. Fallback date parse
+  // 3. Check Thai text date e.g. "30 พ.ย. 2569", "13 พฤศจิกายน 2569", "30 พ.ย. 69"
+  const thaiTextMatch = trimmed.match(/(\d{1,2})\s+([ก-๙.]+)\s+(\d{2,4})/);
+  if (thaiTextMatch) {
+    const dayNum = parseInt(thaiTextMatch[1], 10);
+    const monthToken = thaiTextMatch[2].trim();
+    const monthNum = THAI_MONTH_MAP[monthToken] || THAI_MONTH_MAP[monthToken.replace(/\.$/, '')];
+    const year = normalizeAnyYearToGregorian(parseInt(thaiTextMatch[3], 10));
+    if (monthNum && isValidIsoParts(year, monthNum, dayNum)) {
+      return `${year}-${String(monthNum).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+    }
+  }
+
+  // 4. Fallback date parse
   try {
     const d = new Date(trimmed);
     if (!isNaN(d.getTime())) {
-      let year = d.getFullYear();
-      if (year >= 2500 && year <= 2650) year -= 543;
-      else if (year >= 2060 && year <= 2085) year -= 43;
+      const year = normalizeAnyYearToGregorian(d.getFullYear());
       const month = String(d.getMonth() + 1).padStart(2, '0');
       const day = String(d.getDate()).padStart(2, '0');
       return `${year}-${month}-${day}`;
@@ -127,24 +160,71 @@ export function normalizeDateISO(dateInput: string | null | undefined): string {
 }
 
 /**
+ * Formats an ISO date string into Thai Buddhist Era numeric DD/MM/BBBB (e.g. 30/11/2569)
+ */
+export function formatThaiNumericDate(dateStr: string | null | undefined): string {
+  if (!dateStr) return '';
+  const iso = normalizeDateISO(dateStr);
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return '';
+  const ceYear = parseInt(m[1], 10);
+  const beYear = ceYear >= 2400 ? ceYear : ceYear + 543;
+  return `${m[3]}/${m[2]}/${beYear}`;
+}
+
+/**
+ * Parses a user-entered Thai or Gregorian date string (e.g. "30/11/2569", "30/11/69", "30112569", "30 พ.ย. 2569", "2026-11-30")
+ * into ISO YYYY-MM-DD (Gregorian). Returns '' if invalid.
+ */
+export function parseThaiDateToISO(input: string): string {
+  const cleaned = toArabicDigits(input || '').trim();
+  if (!cleaned) return '';
+
+  // Compact 8-digit DDMMYYYY e.g. 30112569 or 30112026
+  const compactMatch = cleaned.match(/^(\d{2})(\d{2})(\d{4})$/);
+  if (compactMatch) {
+    const dayNum = parseInt(compactMatch[1], 10);
+    const monthNum = parseInt(compactMatch[2], 10);
+    const year = normalizeAnyYearToGregorian(parseInt(compactMatch[3], 10));
+    if (isValidIsoParts(year, monthNum, dayNum)) {
+      return `${year}-${String(monthNum).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+    }
+    return '';
+  }
+
+  const normalized = normalizeDateISO(cleaned);
+  return /^\d{4}-\d{2}-\d{2}$/.test(normalized) ? normalized : '';
+}
+
+/**
  * Convert ISO Date (YYYY-MM-DD) or Timestamp to Thai Buddhist Era Date (e.g., 15 ต.ค. 2567)
  */
 export function formatThaiDate(dateStr: string | null | undefined, isFull: boolean = false): string {
   if (!dateStr) return '-';
   try {
     const normalized = normalizeDateISO(dateStr);
+    const isoParts = normalized.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (isoParts) {
+      const year = parseInt(isoParts[1], 10);
+      const monthIdx = parseInt(isoParts[2], 10) - 1;
+      const day = parseInt(isoParts[3], 10);
+      const thaiYear = year >= 2400 ? year : year + 543;
+      const monthStr = isFull ? THAI_MONTHS_FULL[monthIdx] : THAI_MONTHS_SHORT[monthIdx];
+      if (monthStr) return `${day} ${monthStr} ${thaiYear}`;
+    }
+
     const d = new Date(normalized || dateStr);
     if (isNaN(d.getTime())) return dateStr;
 
     const day = d.getDate();
     const month = d.getMonth();
-    let year = d.getFullYear();
+    const year = d.getFullYear();
 
     // Calculate Buddhist Era year accurately
     let thaiYear: number;
-    if (year >= 2500) {
+    if (year >= 2400) {
       thaiYear = year; // Already Buddhist Era
-    } else if (year >= 2060 && year <= 2085) {
+    } else if (year >= 2050 && year <= 2099) {
       thaiYear = year + 500; // Correct misparsed 20xx BE
     } else {
       thaiYear = year + 543;

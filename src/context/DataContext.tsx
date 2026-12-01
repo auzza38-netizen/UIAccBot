@@ -1201,7 +1201,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const path = `receipts/${receiptId}`;
 
     const rawImg = receiptData.receiptImageUrl ?? existing?.receiptImageUrl ?? '';
-    const safeImageUrl = typeof rawImg === 'string' && rawImg.length <= 350000 ? rawImg : '';
+    const safeImageUrl = typeof rawImg === 'string' && rawImg.length <= 430000 ? rawImg : '';
 
     await runWithSaving(isUpdate ? 'กำลังบันทึกการแก้ไขใบเสร็จ...' : 'กำลังบันทึกใบเสร็จเข้าฐานข้อมูล...', async () => {
       const itemsList = (receiptData.items ?? existing?.items ?? []).slice(0, 200).map((it) =>
@@ -1214,7 +1214,12 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         })
       );
 
-      const safePdfPages = (receiptData.pdfPages ?? existing?.pdfPages)?.slice(0, 50);
+      const safePdfPages = (receiptData.pdfPages ?? existing?.pdfPages)
+        ?.slice(0, 50)
+        .map((pg) => {
+          const { pageImageUrl: _transientImg, ...rest } = pg as any;
+          return sanitizeForFirestore(rest);
+        });
 
       try {
         if (isUpdate && existing) {

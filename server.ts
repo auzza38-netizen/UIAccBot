@@ -804,30 +804,68 @@ function parseBase64Payload(
   return { base64Data: cleanB64, mimeType };
 }
 
+const OCR_THAI_MONTHS: Record<string, number> = {
+  'ม.ค.': 1, 'มกราคม': 1, 'มค': 1,
+  'ก.พ.': 2, 'กุมภาพันธ์': 2, 'กพ': 2,
+  'มี.ค.': 3, 'มีนาคม': 3, 'มีค': 3,
+  'เม.ย.': 4, 'เมษายน': 4, 'เมย': 4,
+  'พ.ค.': 5, 'พฤษภาคม': 5, 'พค': 5,
+  'มิ.ย.': 6, 'มิถุนายน': 6, 'มิย': 6,
+  'ก.ค.': 7, 'กรกฎาคม': 7, 'กค': 7,
+  'ส.ค.': 8, 'สิงหาคม': 8, 'สค': 8,
+  'ก.ย.': 9, 'กันยายน': 9, 'กย': 9,
+  'ต.ค.': 10, 'ตุลาคม': 10, 'ตค': 10,
+  'พ.ย.': 11, 'พฤศจิกายน': 11, 'พย': 11,
+  'ธ.ค.': 12, 'ธันวาคม': 12, 'ธค': 12,
+};
+
+function toArabicOcrDigits(str: string): string {
+  const thai = '๐๑๒๓๔๕๖๗๘๙';
+  return str.replace(/[๐-๙]/g, (c) => String(thai.indexOf(c)));
+}
+
+function normalizeOcrYear(rawYear: number): number {
+  if (rawYear < 100) {
+    return rawYear >= 50 ? 2500 + rawYear - 543 : 2000 + rawYear;
+  }
+  if (rawYear >= 2400 && rawYear <= 2700) {
+    return rawYear - 543;
+  }
+  if (rawYear >= 2050 && rawYear <= 2099) {
+    return rawYear - 43;
+  }
+  return rawYear;
+}
+
 function normalizeOcrDateIso(rawDate: unknown): string {
-  const s = typeof rawDate === 'string' ? rawDate.trim() : '';
+  const s = typeof rawDate === 'string' ? toArabicOcrDigits(rawDate).trim() : '';
   if (!s) return new Date().toISOString().slice(0, 10);
 
-  const isoMatch = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  const isoMatch = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
   if (isoMatch) {
-    let year = Number(isoMatch[1]);
-    if (year >= 2400) year -= 543;
+    const year = normalizeOcrYear(Number(isoMatch[1]));
     const month = isoMatch[2].padStart(2, '0');
     const day = isoMatch[3].padStart(2, '0');
     return `${year}-${month}-${day}`;
   }
 
-  const dmyMatch = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
+  const dmyMatch = s.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2,4})$/);
   if (dmyMatch) {
     const day = dmyMatch[1].padStart(2, '0');
     const month = dmyMatch[2].padStart(2, '0');
-    let year = Number(dmyMatch[3]);
-    if (year < 100) {
-      year = year >= 50 ? 2500 + year - 543 : 2000 + year;
-    } else if (year >= 2400) {
-      year -= 543;
-    }
+    const year = normalizeOcrYear(Number(dmyMatch[3]));
     return `${year}-${month}-${day}`;
+  }
+
+  const thaiMatch = s.match(/(\d{1,2})\s+([ก-๙.]+)\s+(\d{2,4})/);
+  if (thaiMatch) {
+    const day = thaiMatch[1].padStart(2, '0');
+    const tok = thaiMatch[2].trim();
+    const monthNum = OCR_THAI_MONTHS[tok] || OCR_THAI_MONTHS[tok.replace(/\.$/, '')];
+    const year = normalizeOcrYear(Number(thaiMatch[3]));
+    if (monthNum) {
+      return `${year}-${String(monthNum).padStart(2, '0')}-${day}`;
+    }
   }
 
   return new Date().toISOString().slice(0, 10);
@@ -1055,22 +1093,25 @@ async function runGeminiReceiptOcr(params: {
       : 'ค่าวัสดุสิ้นเปลือง, ค่าน้ำมันเชื้อเพลิง, ค่าอาหารและเครื่องดื่ม, ค่าอุปกรณ์ไอทีและเครื่องมือ, ค่าบริการและค่าธรรมเนียม, ค่าใช้จ่ายเบ็ดเตล็ด';
 
   const systemInstruction = [
-    'คุณเป็นผู้เชี่ยวชาญด้านบัญชีไทยและ OCR เอกสารใบเสร็จรับเงิน/ใบกำกับภาษี (Thai Tax Invoice & Receipt OCR).',
+    'คุณเป็นผู้เชี่ยวชาญด้านบัญชีไทยและ OCR เอกสารใบเสร็จรับเงิน/ใบกำกับภาษี (Thai Tax Invoice, Handwritten Cash Bill & Receipt OCR).',
     'อ่านตัวเลขและตัวอักษรจากภาพหรือ PDF ตามความเป็นจริงอย่างแม่นยำที่สุด ห้ามคาดเดาหรือแต่งตัวเลขที่ไม่มีในเอกสารเด็ดขาด.',
     'กฎสำคัญในการแยกแยะข้อมูลเอกสาร:',
     '1. documentType: หากหัวเอกสารหรือเนื้อหามีคำว่า "ใบกำกับภาษี" หรือ "Tax Invoice" (รวมถึง "ใบเสร็จรับเงิน/ใบกำกับภาษี", "ใบส่งของ/ใบกำกับภาษี", "Receipt / Tax Invoice") ให้ตอบ "tax_invoice" เสมอ; หากเป็นใบเสร็จรับเงินทั่วไป/บิลเงินสดที่ไม่มีคำว่าใบกำกับภาษี ให้ตอบ "receipt"; เอกสารอื่นๆ เช่น ใบเสนอราคา/ใบแจ้งหนี้ ให้ตอบ "other".',
-    '2. receiptNumber: อ่านเลขที่เอกสารจากช่อง "เลขที่ใบกำกับภาษี", "เลขที่ใบเสร็จ", "เลขที่เอกสาร", "Invoice No.", "Tax Inv. No.", "Receipt No.", "Doc No." ให้ครบทุกตัวอักษรและตัวเลข ห้ามนำ "รหัสลูกค้า (Customer Code)" หรือ "เลขที่คำสั่งซื้อ (Order No.)" มาใส่แทนเลขที่ใบกำกับภาษี (ยกเว้นเอกสารไม่มีเลขที่ใบเสร็จ/ใบกำกับภาษีจริงๆ).',
-    '3. ผู้ขาย/ผู้ออกเอกสาร (Vendor/Issuer) อยู่ส่วนบนของเอกสาร: อ่าน vendorName (ชื่อบริษัท/ร้านค้าผู้ขาย), vendorTaxId (เลขประจำตัวผู้เสียภาษี 13 หลักของผู้ขาย เฉพาะตัวเลข 13 หลัก ไม่รวมเลขสาขา หากไม่พบให้ส่ง ""), vendorAddress (ที่อยู่เต็มของผู้ขายตามหัวเอกสาร รวมสำนักงานใหญ่หรือสาขาที่ออกใบกำกับภาษี หากไม่พบให้ส่ง "").',
-    '4. ผู้ซื้อ/ลูกค้า (Customer/Buyer) อยู่ในกรอบ "ลูกค้า / ผู้ซื้อ / นามลูกค้า / Bill To / Customer": อ่าน customerName (ชื่อบริษัท/บุคคลผู้ซื้อ หากไม่พบให้ส่ง ""), customerTaxId (เลขประจำตัวผู้เสียภาษี 13 หลักของผู้ซื้อเท่านั้น ห้ามสลับกับเลขภาษีของผู้ขาย หากไม่พบให้ส่ง ""), customerAddress (ที่อยู่เต็มของผู้ซื้อ/ลูกค้า หากไม่พบให้ส่ง "").',
+    '2. receiptNumber: อ่านเลขที่เอกสารจากช่อง "เลขที่ใบกำกับภาษี", "เลขที่ใบเสร็จ", "เลขที่เอกสาร", "เล่มที่/เลขที่", "Invoice No.", "Tax Inv. No.", "Receipt No.", "Doc No." ให้ครบทุกตัวอักษรและตัวเลข (บิลเงินสดเขียนมือมักมี "เล่มที่ ... เลขที่ ..." ให้อ่านเลขที่/เล่มที่ให้ครบ) ห้ามนำ "รหัสลูกค้า (Customer Code)" หรือ "เลขที่คำสั่งซื้อ (Order No.)" มาใส่แทนเลขที่ใบกำกับภาษี.',
+    '3. ผู้ขาย/ผู้ออกเอกสาร (Vendor/Issuer) อยู่ส่วนบนหรือตราประทับของเอกสาร: อ่าน vendorName (ชื่อบริษัท/ร้านค้าผู้ขาย หรือข้อความบนตรายางร้าน), vendorTaxId (เลขประจำตัวผู้เสียภาษี 13 หลักของผู้ขาย เฉพาะตัวเลข 13 หลัก ไม่รวมเลขสาขา หากไม่พบให้ส่ง ""), vendorAddress (ที่อยู่เต็มของผู้ขายตามหัวเอกสาร/ตรายาง หากไม่พบให้ส่ง "").',
+    '4. ผู้ซื้อ/ลูกค้า (Customer/Buyer) อยู่ในกรอบ "ลูกค้า / ผู้ซื้อ / นามลูกค้า / Bill To / Customer / นาม...": อ่าน customerName (ชื่อบริษัท/บุคคลผู้ซื้อ หากไม่พบให้ส่ง ""), customerTaxId (เลขประจำตัวผู้เสียภาษี 13 หลักของผู้ซื้อเท่านั้น ห้ามสลับกับเลขภาษีของผู้ขาย หากไม่พบให้ส่ง ""), customerAddress (ที่อยู่เต็มของผู้ซื้อ/ลูกค้า หากไม่พบให้ส่ง "").',
     '5. paymentMethod: อ่านจากช่อง "วิธีการชำระ / ชำระโดย / Payment" แล้วเลือกตอบเป็นหนึ่งใน 5 ค่าต่อไปนี้เท่านั้น: "เงินสด", "บัตรเครดิต", "โอนเงินผ่านธนาคาร", "QR PromptPay", "อื่นๆ" (หากระบุชื่อธนาคารหรือเลขที่บัญชี เช่น ธ.ไทยพาณิชย์, กสิกร, โอนเงิน ให้ตอบ "โอนเงินผ่านธนาคาร").',
-    'กฎสำคัญในการอ่านยอดเงิน:',
-    '6. grandTotal คือ "ยอดรวมสุทธิ / ยอดชำระทั้งสิ้น / Net Total / Grand Total" ที่พิมพ์ในบิลเท่านั้น ห้ามนำยอด "เงินสดที่รับมา (Cash/Tendered)" หรือ "เงินทอน (Change)" หรือ "จำนวนชิ้น (Qty)" มาใส่เป็น grandTotal เด็ดขาด.',
-    '7. หากบิลแสดงยอดก่อน VAT (subtotal / Before VAT) และ VAT 7% (vatAmount) แยกไว้ ให้อ่านตรงตามที่พิมพ์ในบิล.',
-    '8. หากบิลระบุว่าเป็นราคารวม VAT 7% (VAT Included) แต่ไม่ได้พิมพ์แยกก่อนภาษีและ VAT ให้คำนวณ subtotal = round2(grandTotal / 1.07) และ vatAmount = round2(grandTotal - subtotal).',
-    '9. หากเป็นบิลเงินสด/ใบเสร็จที่ไม่มี VAT (เช่น ค่าอาหารไม่มี VAT, ร้านค้าไม่จด VAT) ให้ vatAmount = 0 และ subtotal = grandTotal + discount.',
-    '10. วันที่พ.ศ. (เช่น 29/11/2569 หรือ 29 พ.ย. 69) ให้แปลงเป็น ค.ศ. รูปแบบ YYYY-MM-DD เสมอ.',
-    '11. ตรวจสอบรายการสินค้าแต่ละบรรทัด (items): อ่านชื่อรายการ จำนวน ราคาต่อหน่วย และยอดรวมต่อบรรทัดให้ครบถ้วน หากเป็น PDF หลายหน้าให้อ่านทุกหน้าแล้วใส่สรุปแยกรายหน้าใน pages.',
-    `12. เลือก suggestedCategory ที่ใกล้เคียงที่สุดจากรายการนี้: [${categoryListText}].`,
+    'กฎสำคัญในการอ่านยอดเงิน และบิลเขียนมือ/สำเนาคาร์บอน (Handwritten Receipts):',
+    '6. grandTotal คือ "ยอดรวมสุทธิ / ยอดชำระทั้งสิ้น / รวมเงิน / Net Total / Grand Total" เท่านั้น ห้ามนำยอด "เงินสดที่รับมา (Cash/Tendered)" หรือ "เงินทอน (Change)" มาใส่เป็น grandTotal เด็ดขาด.',
+    '7. สำหรับ "บิลเงินสดเขียนมือ" หรือ "บิลสำเนาคาร์บอน" ที่ลายมือหวัด ไม่ชัด หรือหมึกจาง:',
+    '   - ระวังตัวเลขเขียนมือที่คล้ายกัน: 1 กับ 7, 3 กับ 8, 4 กับ 9, 5 กับ 6, 0 กับ 6 และเลขไทย (๐-๙) หากมีการขีดฆ่า/เขียนทับ ให้ใช้ค่าที่แก้ไขล่าสุด.',
+    '   - ให้อ่าน "จำนวนเงินตัวอักษรภาษาไทย" ท้ายบิลเสมอ (เช่น "สองพันห้าร้อยบาทถ้วน", "สี่ร้อยห้าสิบบาทถ้วน") แล้วนำมาเทียบยืนยันกับตัวเลข grandTotal เพื่อป้องกันการอ่านลายมือตัวเลขผิด!',
+    '   - ตรวจสอบความถูกต้องทางคณิตศาสตร์ก่อนตอบ JSON: แต่ละบรรทัด quantity * unitPrice ต้องเท่ากับ amount และผลรวมของ items.amount ทั้งหมดต้องสอดคล้องกับ subtotal / grandTotal (หากตัวเลขใดอ่านได้กำกวม ให้ใช้ผลคูณและผลรวมแนวตั้งช่วยแยกแยะ แต่ห้ามเมคตัวเลข).',
+    '   - หากลายมือไม่ชัดเจนจนยอดรวมรายการไม่ตรงกับยอดท้ายบิล หรือตัวเลขคลุมเครือ ให้ตั้ง needsReview = true พร้อมอธิบายจุดที่ควรตรวจสอบใน reviewReasons.',
+    '8. หากบิลแสดงยอดก่อน VAT (subtotal) และ VAT 7% (vatAmount) แยกไว้ ให้อ่านตรงตามที่พิมพ์ในบิล; หากระบุรวม VAT 7% แต่ไม่แยก ให้ออก subtotal = round2(grandTotal / 1.07) และ vatAmount = round2(grandTotal - subtotal); หากไม่มี VAT ให้ vatAmount = 0 และ subtotal = grandTotal + discount.',
+    '9. วันที่พ.ศ. (เช่น 29/11/2569, 29 พ.ย. 69, ๒๙ พฤศจิกายน ๒๕๖๙) ให้แปลงเป็น ค.ศ. รูปแบบ YYYY-MM-DD เสมอ (พ.ศ. - 543 = ค.ศ.).',
+    '10. อ่านรายการสินค้าแต่ละบรรทัด (items) ให้ครบถ้วน; หากเป็น PDF หลายหน้าที่มีบิลแยกกันในแต่ละหน้า ให้อ่านข้อมูลของแต่ละหน้าแยกเป็นอิสระห้ามนำชื่อร้าน/เลขที่บิลหน้าแรกมาใส่ในหน้าถัดไป.',
+    `11. เลือก suggestedCategory ที่ใกล้เคียงที่สุดจากรายการนี้: [${categoryListText}].`,
   ].join('\n');
 
   const isPdf = params.mimeType === 'application/pdf';
@@ -1150,10 +1191,16 @@ async function runGeminiReceiptOcr(params: {
         properties: {
           pageNumber: { type: Type.INTEGER },
           pageTitle: { type: Type.STRING },
+          documentType: { type: Type.STRING },
           receiptNumber: { type: Type.STRING },
           vendorName: { type: Type.STRING },
           vendorTaxId: { type: Type.STRING },
+          vendorAddress: { type: Type.STRING },
+          customerName: { type: Type.STRING },
+          customerTaxId: { type: Type.STRING },
+          customerAddress: { type: Type.STRING },
           documentDate: { type: Type.STRING },
+          paymentMethod: { type: Type.STRING },
           subtotal: { type: Type.NUMBER },
           vatAmount: { type: Type.NUMBER },
           grandTotal: { type: Type.NUMBER },
@@ -1187,7 +1234,7 @@ async function runGeminiReceiptOcr(params: {
             },
           },
           {
-            text: `อ่านข้อมูลใบเสร็จ/ใบกำกับภาษีจากไฟล์ "${params.fileName || 'receipt'}" ให้ครบทุกช่อง ทั้งประเภทเอกสาร เลขที่ใบเสร็จ/ใบกำกับภาษี ชื่อและเลขประจำตัวผู้เสียภาษี 13 หลักและที่อยู่ของทั้งผู้ขายและผู้ซื้อ วิธีชำระเงิน รายการสินค้า และยอดเงิน แล้วส่งกลับเป็น JSON ตาม schema ที่กำหนด`,
+            text: `อ่านข้อมูลใบเสร็จ/บิลเงินสด/ใบกำกับภาษีจากไฟล์ "${params.fileName || 'receipt'}" ให้ครบทุกช่อง ทั้งประเภทเอกสาร เลขที่ใบเสร็จ/ใบกำกับภาษี ชื่อและเลขประจำตัวผู้เสียภาษี 13 หลักและที่อยู่ของทั้งผู้ขายและผู้ซื้อ วันที่ (แปลง พ.ศ. เป็น YYYY-MM-DD) วิธีชำระเงิน รายการสินค้า (ตรวจ quantity * unitPrice และผลรวมรายการ) บาทตัวอักษรท้ายบิล และยอดเงิน แล้วส่งกลับเป็น JSON ตาม schema ที่กำหนด`,
           },
         ],
       },
@@ -1270,6 +1317,23 @@ async function runGeminiReceiptOcr(params: {
     );
   }
 
+  if (items.length > 0 && grandTotal > 0) {
+    const itemsSum = round2(items.reduce((sum: number, it: any) => sum + (it.amount || 0), 0));
+    const matchesSubtotal = Math.abs(itemsSum - subtotal) <= 2.0 || Math.abs(itemsSum - discount - subtotal) <= 2.0;
+    const matchesGrand = Math.abs(itemsSum - grandTotal) <= 2.0 || Math.abs(itemsSum - discount - grandTotal) <= 2.0;
+    const matchesVatIncluded = vatAmount > 0 && Math.abs(itemsSum / 1.07 - subtotal) <= 2.5;
+    if (itemsSum > 0 && !matchesSubtotal && !matchesGrand && !matchesVatIncluded) {
+      needsReview = true;
+      reviewReasons.push(
+        `ผลรวมรายการสินค้าย่อย (${itemsSum.toLocaleString('th-TH', {
+          minimumFractionDigits: 2,
+        })}) ไม่ตรงกับยอดรวมบนบิล (${grandTotal.toLocaleString('th-TH', {
+          minimumFractionDigits: 2,
+        })}) กรุณาตรวจสอบลายมือ/ตัวเลขอีกครั้ง`
+      );
+    }
+  }
+
   const rawDocType = String(parsed.documentType || '').trim().toLowerCase();
   const normalizedDocType =
     rawDocType === 'tax_invoice' || rawDocType === 'other'
@@ -1282,10 +1346,16 @@ async function runGeminiReceiptOcr(params: {
     ? parsed.pages.map((p: any, idx: number) => ({
         pageNumber: Number(p?.pageNumber) || idx + 1,
         pageTitle: String(p?.pageTitle || `หน้า ${idx + 1}`),
+        documentType: String(p?.documentType || '').toLowerCase() === 'tax_invoice' ? 'tax_invoice' : 'receipt',
         receiptNumber: String(p?.receiptNumber || ''),
-        vendorName: String(p?.vendorName || parsed.vendorName || ''),
-        vendorTaxId: String(p?.vendorTaxId || parsed.vendorTaxId || '').replace(/[^0-9]/g, ''),
-        documentDate: normalizeOcrDateIso(p?.documentDate || parsed.documentDate),
+        vendorName: String(p?.vendorName || '').trim(),
+        vendorTaxId: String(p?.vendorTaxId || '').replace(/[^0-9]/g, ''),
+        vendorAddress: String(p?.vendorAddress || '').trim(),
+        customerName: String(p?.customerName || '').trim(),
+        customerTaxId: String(p?.customerTaxId || '').replace(/[^0-9]/g, ''),
+        customerAddress: String(p?.customerAddress || '').trim(),
+        documentDate: p?.documentDate ? normalizeOcrDateIso(p.documentDate) : '',
+        paymentMethod: p?.paymentMethod ? normalizeOcrPaymentMethod(p.paymentMethod) : undefined,
         subtotal: round2(numOrZero(p?.subtotal)),
         vatAmount: round2(numOrZero(p?.vatAmount)),
         grandTotal: round2(numOrZero(p?.grandTotal)),

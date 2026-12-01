@@ -3,6 +3,7 @@ import { useData } from '../context/DataContext';
 import { useAuth } from '../context/AuthContext';
 import { Receipt, ReceiptItem } from '../types';
 import { formatCurrency, formatThaiDate, formatThaiDateTime } from '../utils/formatters';
+import { ThaiDateInput } from './ThaiDateInput';
 import {
   X,
   CheckCircle2,
@@ -548,14 +549,12 @@ export const ReceiptDetailModal: React.FC<ReceiptDetailModalProps> = ({
 
                       <div>
                         <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                          วันที่ในใบเสร็จ <span className="text-rose-500">*</span>
+                          วันที่ในใบเสร็จ (พ.ศ.) <span className="text-rose-500">*</span>
                         </label>
-                        <input
-                          type="date"
+                        <ThaiDateInput
                           required
                           value={editForm.documentDate}
-                          onChange={(e) => setEditForm({ ...editForm, documentDate: e.target.value })}
-                          className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-900 font-mono"
+                          onChange={(iso) => setEditForm({ ...editForm, documentDate: iso })}
                         />
                       </div>
 

@@ -41,6 +41,7 @@ export interface ReceiptItem {
 export interface PDFPageBreakdown {
   pageNumber: number;
   pageTitle?: string;
+  documentType?: DocumentType;
   receiptNumber?: string;
   vendorName?: string;
   vendorTaxId?: string;
@@ -49,9 +50,18 @@ export interface PDFPageBreakdown {
   customerTaxId?: string;
   customerAddress?: string;
   documentDate?: string;
+  paymentMethod?: string;
+  categoryId?: string;
+  suggestedCategory?: string;
   subtotal?: number;
   vatAmount?: number;
+  withholdingTax?: number;
+  discount?: number;
   grandTotal?: number;
+  ocrNotes?: string;
+  needsReview?: boolean;
+  reviewReasons?: string[];
+  pageImageUrl?: string;
   items: ReceiptItem[];
 }
 
