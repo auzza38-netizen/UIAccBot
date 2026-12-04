@@ -47,10 +47,16 @@ import { runRealReceiptOcr } from '../services/ocrService';
 import {
   inspectPdfBase64,
   getPdfPageCount,
+  getPdfPageText,
   renderPdfPagesToImages,
+  buildOcrImagePayloads,
   compressImageDataUrlForStorage,
   PdfPasswordRequiredError,
 } from '../utils/pdfHelper';
+import {
+  buildKnownBuyersList,
+  validateAndInspectThaiTaxId,
+} from '../utils/taxIdHelper';
 import { ThaiDateInput } from './ThaiDateInput';
 
 export interface BatchReceiptItem {
@@ -61,6 +67,7 @@ export interface BatchReceiptItem {
   mimeType: string;
   isPdf: boolean;
   base64: string;
+  pdfText?: string;
   hash: string;
   status: 'pending' | 'processing' | 'completed' | 'needs_review' | 'failed' | 'duplicate';
   duplicateReason?: string;
@@ -328,7 +335,8 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     });
   };
 
-  // Optimize image size for sharp handwritten/receipt OCR (kept high-res for AI; compressed separately on Firestore save)
+  // Optimize image size with width-aware scaling so tall/long receipts never lose horizontal sharpness;
+  // buildOcrImagePayloads separately creates zoomed overlapping horizontal strips for tall bills.
   const optimizeImageForOcr = async (file: File): Promise<string> => {
     if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
       return readFileAsBase64(file);
@@ -339,11 +347,12 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
       const url = URL.createObjectURL(file);
       img.onload = () => {
         URL.revokeObjectURL(url);
-        const maxDim = 1850;
         let width = img.width;
         let height = img.height;
-        const needsResize = width > maxDim || height > maxDim;
-        const needsCompress = file.size > 750 * 1024;
+        const maxWidth = 1750;
+        const maxHeight = 4400;
+        const needsResize = width > maxWidth || height > maxHeight;
+        const needsCompress = file.size > 1400 * 1024;
 
         if (!needsResize && !needsCompress) {
           readFileAsBase64(file).then(resolve);
@@ -351,13 +360,9 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
         }
 
         if (needsResize) {
-          if (width > height) {
-            height = Math.round((height * maxDim) / width);
-            width = maxDim;
-          } else {
-            width = Math.round((width * maxDim) / height);
-            height = maxDim;
-          }
+          const scale = Math.min(maxWidth / Math.max(width, 1), maxHeight / Math.max(height, 1), 1);
+          width = Math.max(1, Math.round(width * scale));
+          height = Math.max(1, Math.round(height * scale));
         }
         const canvas = document.createElement('canvas');
         canvas.width = width;
@@ -367,7 +372,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
           ctx.fillStyle = '#FFFFFF';
           ctx.fillRect(0, 0, width, height);
           ctx.drawImage(img, 0, 0, width, height);
-          resolve(canvas.toDataURL('image/jpeg', 0.9));
+          resolve(canvas.toDataURL('image/jpeg', 0.91));
         } else {
           readFileAsBase64(file).then(resolve);
         }
@@ -455,7 +460,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
               const pageCount = await getPdfPageCount(b64);
               const renderedPages = await renderPdfPagesToImages(b64, {
                 maxPages: Math.min(pageCount, 30),
-                maxDim: 1850,
+                maxDim: 1650,
                 quality: 0.9,
               });
               for (const pg of renderedPages) {
@@ -468,6 +473,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                   mimeType: 'image/jpeg',
                   isPdf: false,
                   base64: pg.base64DataUrl,
+                  pdfText: pg.extractedText,
                   hash: h,
                   status: 'pending',
                   projectId: projectId || (projects[0]?.projectId || ''),
@@ -554,63 +560,108 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
     return fallbackId || categoryId || 'cat-other';
   };
 
-  // Helper to run Receipt OCR with automatic PDF validation and client-side page rendering fallback (1-page)
+  // Helper to run Receipt OCR with PDF text extraction + high-res long-receipt tiling + known buyer reference
   const runReceiptOcrWithPdfFallback = async (
     base64: string,
     mimeType: string,
     fileName?: string,
-    passwordOverride?: string
+    passwordOverride?: string,
+    preExtractedPdfText?: string
   ) => {
     const isPdf =
       mimeType === 'application/pdf' || (fileName || '').toLowerCase().endsWith('.pdf');
     const categoryNames = categories.map((c) => c.categoryName);
+    const knownBuyers = buildKnownBuyersList(receipts);
 
     if (isPdf) {
       const inspection = inspectPdfBase64(base64);
       if (!inspection.valid) {
         throw new Error(inspection.reason || 'ไฟล์ PDF ว่างเปล่าหรือเสียหาย');
       }
+      const extractedText = preExtractedPdfText || (await getPdfPageText(base64, 1, passwordOverride));
       if (inspection.isEncrypted || base64.length > 3_500_000) {
         const pages = await renderPdfPagesToImages(base64, {
           password: passwordOverride || undefined,
           maxPages: 1,
-          maxDim: 1850,
+          maxDim: 1650,
           quality: 0.9,
         });
+        const tiled = await buildOcrImagePayloads(pages[0].base64DataUrl);
         return runRealReceiptOcr({
-          imageBase64: pages[0].base64DataUrl,
+          imageBase64: tiled.primaryImage,
+          extraImages: tiled.extraImages,
+          pdfText: pages[0].extractedText || extractedText || undefined,
+          knownBuyers,
           fileName: fileName ? `${fileName} (page 1)` : undefined,
           mimeType: 'image/jpeg',
           categoryNames,
         });
       }
-    }
 
-    try {
-      return await runRealReceiptOcr({
-        imageBase64: base64,
-        fileName,
-        mimeType,
-        categoryNames,
-      });
-    } catch (err: any) {
-      const msg = String(err?.message || '');
-      if (isPdf && /empty|corrupted|malformed|เข้ารหัส|รหัสผ่าน|INVALID_ARGUMENT|TIMEOUT|504/i.test(msg)) {
+      try {
+        // For single-page digital PDFs, also render crisp image + extract text layer so long PDFs or custom fonts never misread
         const pages = await renderPdfPagesToImages(base64, {
           password: passwordOverride || undefined,
           maxPages: 1,
-          maxDim: 1850,
+          maxDim: 1650,
           quality: 0.9,
         });
-        return runRealReceiptOcr({
-          imageBase64: pages[0].base64DataUrl,
-          fileName: fileName ? `${fileName} (page 1)` : undefined,
-          mimeType: 'image/jpeg',
+        const tiled = await buildOcrImagePayloads(pages[0].base64DataUrl);
+        // Send rendered JPEG + extra zoomed strips + raw PDF text layer if tall/dense, or raw PDF + pdfText
+        if (tiled.extraImages.length > 0) {
+          return await runRealReceiptOcr({
+            imageBase64: tiled.primaryImage,
+            extraImages: tiled.extraImages,
+            pdfText: pages[0].extractedText || extractedText || undefined,
+            knownBuyers,
+            fileName,
+            mimeType: 'image/jpeg',
+            categoryNames,
+          });
+        }
+        return await runRealReceiptOcr({
+          imageBase64: base64,
+          pdfText: pages[0].extractedText || extractedText || undefined,
+          knownBuyers,
+          fileName,
+          mimeType,
           categoryNames,
         });
+      } catch (err: any) {
+        const msg = String(err?.message || '');
+        if (/empty|corrupted|malformed|เข้ารหัส|รหัสผ่าน|INVALID_ARGUMENT|TIMEOUT|504/i.test(msg)) {
+          const pages = await renderPdfPagesToImages(base64, {
+            password: passwordOverride || undefined,
+            maxPages: 1,
+            maxDim: 1650,
+            quality: 0.9,
+          });
+          const tiled = await buildOcrImagePayloads(pages[0].base64DataUrl);
+          return runRealReceiptOcr({
+            imageBase64: tiled.primaryImage,
+            extraImages: tiled.extraImages,
+            pdfText: pages[0].extractedText || extractedText || undefined,
+            knownBuyers,
+            fileName: fileName ? `${fileName} (page 1)` : undefined,
+            mimeType: 'image/jpeg',
+            categoryNames,
+          });
+        }
+        throw err;
       }
-      throw err;
     }
+
+    // Standard Image input: apply automatic overlapping vertical strip tiling for tall/long receipts
+    const tiled = await buildOcrImagePayloads(base64);
+    return runRealReceiptOcr({
+      imageBase64: tiled.primaryImage,
+      extraImages: tiled.extraImages,
+      pdfText: preExtractedPdfText || undefined,
+      knownBuyers,
+      fileName,
+      mimeType,
+      categoryNames,
+    });
   };
 
   // Run Real Server-Side Gemini Vision OCR (Single Mode - automatically splits & OCRs multi-page PDFs page by page!)
@@ -626,6 +677,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
       base64.startsWith('data:application/pdf') ||
       (imageFile?.name || '').toLowerCase().endsWith('.pdf');
     const categoryNames = categories.map((c) => c.categoryName);
+    const knownBuyers = buildKnownBuyersList(receipts);
 
     try {
       if (isPdf) {
@@ -645,7 +697,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
           throw pdfErr;
         }
 
-        // MULTI-PAGE PDF (e.g. 10 bills in 1 PDF): Render each page cleanly & OCR each page independently!
+        // MULTI-PAGE PDF (e.g. 10 bills in 1 PDF): Render each page cleanly, extract PDF text layer, tile if tall, & OCR independently!
         if (pageCount > 1) {
           const maxPagesToRead = Math.min(pageCount, 30);
           setPdfScanProgress({ phase: 'rendering', current: 0, total: maxPagesToRead });
@@ -653,7 +705,7 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
           const renderedPages = await renderPdfPagesToImages(base64, {
             password: passwordOverride || pdfPassword || undefined,
             maxPages: maxPagesToRead,
-            maxDim: 1850,
+            maxDim: 1650,
             quality: 0.9,
             onPageRendered: (curr, tot) => {
               setPdfScanProgress({ phase: 'rendering', current: curr, total: tot });
@@ -675,8 +727,12 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
               chunk.map(async (pg, offset) => {
                 const idx = start + offset;
                 try {
+                  const tiled = await buildOcrImagePayloads(pg.base64DataUrl);
                   const res = await runRealReceiptOcr({
-                    imageBase64: pg.base64DataUrl,
+                    imageBase64: tiled.primaryImage,
+                    extraImages: tiled.extraImages,
+                    pdfText: pg.extractedText,
+                    knownBuyers,
                     fileName: `${imageFile?.name || 'receipt.pdf'} - หน้า ${pg.pageNumber}`,
                     mimeType: 'image/jpeg',
                     categoryNames,
@@ -907,7 +963,9 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
       const result = await runReceiptOcrWithPdfFallback(
         item.base64,
         item.mimeType,
-        item.fileName
+        item.fileName,
+        undefined,
+        item.pdfText
       );
 
       if (!result || !result.success) {
@@ -2026,7 +2084,42 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
 
                           <div className="grid grid-cols-2 gap-2">
                             <div>
-                              <label className="block text-[11px] font-semibold text-teal-800 mb-1">ชื่อลูกค้า / ผู้ซื้อ (ในบิล)</label>
+                              <div className="flex items-center justify-between gap-1 mb-1">
+                                <label className="block text-[11px] font-semibold text-teal-800">ชื่อลูกค้า / ผู้ซื้อ (ในบิล)</label>
+                                {(() => {
+                                  const known = buildKnownBuyersList(receipts);
+                                  if (known.length === 0) return null;
+                                  return (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setBatchItems((prev) =>
+                                          prev.map((it, i) =>
+                                            i === editingBatchItemIndex
+                                              ? {
+                                                  ...it,
+                                                  extracted: {
+                                                    ...(it.extracted || ({} as any)),
+                                                    customerName: known[0].name,
+                                                    customerTaxId: known[0].taxId,
+                                                    customerAddress:
+                                                      known[0].address && !it.extracted?.customerAddress
+                                                        ? known[0].address
+                                                        : it.extracted?.customerAddress || '',
+                                                  },
+                                                }
+                                              : it
+                                          )
+                                        );
+                                      }}
+                                      className="text-[10px] text-teal-700 hover:underline font-semibold cursor-pointer truncate max-w-[130px]"
+                                      title={`เติม ${known[0].name} (${known[0].taxId})`}
+                                    >
+                                      ใช้ข้อมูลกิจการ
+                                    </button>
+                                  );
+                                })()}
+                              </div>
                               <input
                                 type="text"
                                 value={batchItems[editingBatchItemIndex].extracted?.customerName || ''}
@@ -2074,6 +2167,46 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                                 placeholder="เลข 13 หลักผู้ซื้อ"
                                 className="w-full px-2.5 py-1.5 border border-teal-300 rounded-lg font-mono"
                               />
+                              {(() => {
+                                const cCheck = validateAndInspectThaiTaxId(
+                                  batchItems[editingBatchItemIndex].extracted?.customerTaxId || '',
+                                  buildKnownBuyersList(receipts)
+                                );
+                                if (cCheck.isEmpty) return null;
+                                return cCheck.isValid ? (
+                                  <span className="block text-[10px] text-emerald-700 mt-0.5">
+                                    ✓ เลขผู้เสียภาษี 13 หลักถูกต้อง
+                                  </span>
+                                ) : (
+                                  <span className="block text-[10px] text-rose-600 mt-0.5 font-medium">
+                                    ⚠ {cCheck.issueMessage}
+                                    {cCheck.suggestedTaxId && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const fixed = cCheck.suggestedTaxId!;
+                                          setBatchItems((prev) =>
+                                            prev.map((it, i) =>
+                                              i === editingBatchItemIndex
+                                                ? {
+                                                    ...it,
+                                                    extracted: {
+                                                      ...(it.extracted || ({} as any)),
+                                                      customerTaxId: fixed,
+                                                    },
+                                                  }
+                                                : it
+                                            )
+                                          );
+                                        }}
+                                        className="ml-1.5 underline font-bold text-teal-700 cursor-pointer"
+                                      >
+                                        แก้เป็น {cCheck.suggestedTaxId}
+                                      </button>
+                                    )}
+                                  </span>
+                                );
+                              })()}
                             </div>
                           </div>
 
@@ -2151,30 +2284,65 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                             </div>
                           </div>
 
-                          <div>
-                            <label className="block text-[11px] font-semibold text-slate-600 mb-1">ยอดสุทธิ (Grand Total ฿)</label>
-                            <input
-                              type="number"
-                              step="0.01"
-                              value={batchItems[editingBatchItemIndex].extracted?.grandTotal || ''}
-                              onChange={(e) => {
-                                const v = Number(e.target.value);
-                                setBatchItems((prev) =>
-                                  prev.map((it, i) =>
-                                    i === editingBatchItemIndex
-                                      ? {
-                                          ...it,
-                                          extracted: {
-                                            ...(it.extracted || ({} as any)),
-                                            grandTotal: v,
-                                          },
-                                        }
-                                      : it
-                                  )
-                                );
-                              }}
-                              className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg font-mono font-bold text-teal-800 text-sm"
-                            />
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-600 mb-1">ยอดสุทธิ (Grand Total ฿)</label>
+                              <input
+                                type="number"
+                                step="0.01"
+                                value={batchItems[editingBatchItemIndex].extracted?.grandTotal || ''}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  setBatchItems((prev) =>
+                                    prev.map((it, i) =>
+                                      i === editingBatchItemIndex
+                                        ? {
+                                            ...it,
+                                            extracted: {
+                                              ...(it.extracted || ({} as any)),
+                                              grandTotal: v,
+                                            },
+                                          }
+                                        : it
+                                    )
+                                  );
+                                }}
+                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg font-mono font-bold text-teal-800 text-sm"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-600 mb-1">วิธีชำระเงิน</label>
+                              <select
+                                value={batchItems[editingBatchItemIndex].extracted?.paymentMethod || 'ไม่ระบุ'}
+                                onChange={(e) => {
+                                  const v = e.target.value;
+                                  setBatchItems((prev) =>
+                                    prev.map((it, i) =>
+                                      i === editingBatchItemIndex
+                                        ? {
+                                            ...it,
+                                            extracted: {
+                                              ...(it.extracted || ({} as any)),
+                                              paymentMethod: v,
+                                            },
+                                          }
+                                        : it
+                                    )
+                                  );
+                                }}
+                                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-900"
+                              >
+                                <option value="เงินสด">เงินสด</option>
+                                <option value="โอนเงินผ่านธนาคาร">โอนเงินผ่านธนาคาร</option>
+                                <option value="QR PromptPay">QR PromptPay</option>
+                                <option value="บัตรเครดิต">บัตรเครดิต</option>
+                                <option value="เช็คธนาคาร">เช็คธนาคาร</option>
+                                <option value="ยังไม่ชำระ / เงินเชื่อ">ยังไม่ชำระ / เงินเชื่อ (ใบแจ้งหนี้)</option>
+                                <option value="ไม่ระบุ">ไม่ระบุ (ตามบิล)</option>
+                                <option value="อื่นๆ">อื่นๆ</option>
+                              </select>
+                            </div>
                           </div>
 
                           <div>
@@ -2967,6 +3135,28 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                               onChange={(e) => setVendorTaxId(e.target.value)}
                               className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-slate-900 font-mono"
                             />
+                            {(() => {
+                              const vCheck = validateAndInspectThaiTaxId(vendorTaxId);
+                              if (vCheck.isEmpty) return null;
+                              return vCheck.isValid ? (
+                                <span className="block text-[10px] text-emerald-700 mt-0.5">
+                                  ✓ เลขผู้เสียภาษี 13 หลักถูกต้อง
+                                </span>
+                              ) : (
+                                <span className="block text-[10px] text-amber-700 mt-0.5">
+                                  ⚠ {vCheck.issueMessage}
+                                  {vCheck.suggestedTaxId && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setVendorTaxId(vCheck.suggestedTaxId!)}
+                                      className="ml-1.5 underline font-bold text-teal-700 cursor-pointer"
+                                    >
+                                      ใช้ {vCheck.suggestedTaxId}
+                                    </button>
+                                  )}
+                                </span>
+                              );
+                            })()}
                           </div>
 
                           {/* Payment Method */}
@@ -2980,9 +3170,12 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                               className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-slate-900"
                             >
                               <option value="เงินสด">เงินสด</option>
-                              <option value="บัตรเครดิต">บัตรเครดิต</option>
                               <option value="โอนเงินผ่านธนาคาร">โอนเงินผ่านธนาคาร</option>
                               <option value="QR PromptPay">QR PromptPay</option>
+                              <option value="บัตรเครดิต">บัตรเครดิต</option>
+                              <option value="เช็คธนาคาร">เช็คธนาคาร</option>
+                              <option value="ยังไม่ชำระ / เงินเชื่อ">ยังไม่ชำระ / เงินเชื่อ (ใบแจ้งหนี้)</option>
+                              <option value="ไม่ระบุ">ไม่ระบุ (ตามบิล)</option>
                               <option value="อื่นๆ">อื่นๆ</option>
                             </select>
                           </div>
@@ -3003,9 +3196,31 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
 
                           {/* Customer / Buyer Name */}
                           <div>
-                            <label className="block text-[11px] font-semibold text-teal-800 mb-1">
-                              ชื่อลูกค้า / ผู้ซื้อ (ในบิล)
-                            </label>
+                            <div className="flex items-center justify-between mb-1 gap-1">
+                              <label className="block text-[11px] font-semibold text-teal-800">
+                                ชื่อลูกค้า / ผู้ซื้อ (ในบิล)
+                              </label>
+                              {(() => {
+                                const known = buildKnownBuyersList(receipts);
+                                if (known.length === 0) return null;
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setCustomerName(known[0].name);
+                                      setCustomerTaxId(known[0].taxId);
+                                      if (known[0].address && !customerAddress) {
+                                        setCustomerAddress(known[0].address);
+                                      }
+                                    }}
+                                    className="text-[10px] text-teal-700 hover:underline font-semibold cursor-pointer truncate max-w-[165px]"
+                                    title={`เติม ${known[0].name} (${known[0].taxId})`}
+                                  >
+                                    ใช้ข้อมูลกิจการ ({known[0].taxId.slice(0, 5)}…)
+                                  </button>
+                                );
+                              })()}
+                            </div>
                             <input
                               type="text"
                               placeholder="ชื่อลูกค้าหรือผู้ซื้อที่ระบุในบิล"
@@ -3027,6 +3242,28 @@ export const ReceiptUploadModal: React.FC<ReceiptUploadModalProps> = ({
                               onChange={(e) => setCustomerTaxId(e.target.value)}
                               className="w-full px-2.5 py-1.5 border border-teal-300 rounded-md bg-white text-slate-900 font-mono"
                             />
+                            {(() => {
+                              const cCheck = validateAndInspectThaiTaxId(customerTaxId, buildKnownBuyersList(receipts));
+                              if (cCheck.isEmpty) return null;
+                              return cCheck.isValid ? (
+                                <span className="block text-[10px] text-emerald-700 mt-0.5">
+                                  ✓ เลขผู้เสียภาษี 13 หลักถูกต้อง
+                                </span>
+                              ) : (
+                                <span className="block text-[10px] text-rose-600 mt-0.5 font-medium">
+                                  ⚠ {cCheck.issueMessage}
+                                  {cCheck.suggestedTaxId && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setCustomerTaxId(cCheck.suggestedTaxId!)}
+                                      className="ml-1.5 underline font-bold text-teal-700 cursor-pointer"
+                                    >
+                                      แก้เป็น {cCheck.suggestedTaxId}
+                                    </button>
+                                  )}
+                                </span>
+                              );
+                            })()}
                           </div>
 
                           {/* Customer / Buyer Address */}

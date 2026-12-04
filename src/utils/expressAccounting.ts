@@ -241,9 +241,16 @@ function resolveCreditByPaymentMethod(
 ): { code: string; name: string } {
   const pm = (paymentMethod || '').toLowerCase();
   let code = mappingCreditCode || config.defaultCashAccountCode || '1111-01';
-  if (pm.includes('เชื่อ') || pm.includes('เจ้าหนี้') || pm.includes('เครดิตเทอม')) {
+  if (pm.includes('เชื่อ') || pm.includes('ยังไม่ชำระ') || pm.includes('เจ้าหนี้') || pm.includes('เครดิตเทอม')) {
     code = config.defaultApAccountCode || '2111-01';
-  } else if (pm.includes('โอน') || pm.includes('ธนาคาร') || pm.includes('promptpay') || pm.includes('บัตร')) {
+  } else if (
+    pm.includes('โอน') ||
+    pm.includes('ธนาคาร') ||
+    pm.includes('เช็ค') ||
+    pm.includes('cheque') ||
+    pm.includes('promptpay') ||
+    pm.includes('บัตร')
+  ) {
     code = config.defaultBankAccountCode || '1112-01';
   } else if (pm.includes('เงินสด')) {
     code = config.defaultCashAccountCode || '1111-01';

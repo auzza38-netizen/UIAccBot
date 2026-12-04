@@ -293,10 +293,10 @@ function resolveCreditAccount(paymentMethod: string, fallbackCode?: string): { c
     return { code: fallbackCode, name: known?.accountName || 'บัญชีคู่ค้า/เงินจ่าย' };
   }
   const pm = paymentMethod.toLowerCase();
-  if (pm.includes('เชื่อ') || pm.includes('เจ้าหนี้') || pm.includes('ap') || pm.includes('credit')) {
+  if (pm.includes('เชื่อ') || pm.includes('ยังไม่ชำระ') || pm.includes('เจ้าหนี้') || pm.includes('ap') || pm.includes('credit term')) {
     return { code: '2111-01', name: 'เจ้าหนี้การค้าในประเทศ (AP)' };
   }
-  if (pm.includes('โอน') || pm.includes('ธนาคาร') || pm.includes('promptpay') || pm.includes('bank')) {
+  if (pm.includes('โอน') || pm.includes('ธนาคาร') || pm.includes('เช็ค') || pm.includes('cheque') || pm.includes('promptpay') || pm.includes('bank')) {
     return { code: '1112-01', name: 'เงินฝากธนาคาร - ออมทรัพย์' };
   }
   return { code: '1111-01', name: 'เงินสดในมือ (Petty Cash / Cash)' };
@@ -975,11 +975,15 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
 async function generateContentWithRetryAndFallback(
   ai: GoogleGenAI,
   request: { contents: any; config: any },
-  options?: { validateText?: (text: string) => boolean }
+  options?: {
+    validateText?: (text: string) => boolean;
+    primaryThinkingLevel?: ThinkingLevel;
+  }
 ): Promise<{ response: any; modelUsed: string; fallbackTriggered: boolean }> {
-  const totalDeadlineMs = 20000;
-  const hedgeDelayMs = 5500;
+  const totalDeadlineMs = 24000;
+  const hedgeDelayMs = 6800;
   const validateText = options?.validateText;
+  const primaryThinking = options?.primaryThinkingLevel ?? ThinkingLevel.LOW;
 
   const callModel = async (
     model: string,
@@ -1012,7 +1016,7 @@ async function generateContentWithRetryAndFallback(
 
   const primaryPromise = callModel(
     'gemini-4-hydrogen',
-    ThinkingLevel.LOW,
+    primaryThinking,
     totalDeadlineMs,
     false
   ).finally(() => {
@@ -1062,11 +1066,18 @@ async function generateContentWithRetryAndFallback(
   }
 }
 
-function normalizeOcrPaymentMethod(raw: unknown): string {
+function normalizeOcrPaymentMethod(raw: unknown, docType?: string): string {
   const val = String(raw || '').trim();
-  if (!val) return 'เงินสด';
-  if (/promptpay|qr/i.test(val)) return 'QR PromptPay';
-  if (/บัตรเครดิต|credit\s*card|visa|mastercard|jcb/i.test(val)) return 'บัตรเครดิต';
+  if (!val) {
+    return docType === 'other' ? 'ยังไม่ชำระ / เงินเชื่อ' : 'ไม่ระบุ';
+  }
+  if (/เช็ค|cheque|chq|\bcheck\b/i.test(val)) return 'เช็คธนาคาร';
+  if (/ยังไม่ชำระ|รอชำระ|เครดิตเทอม|เงินเชื่อ|credit\s*term|unpaid|invoice|ใบแจ้งหนี้|ครบกำหนด|due\s*date/i.test(val)) {
+    return 'ยังไม่ชำระ / เงินเชื่อ';
+  }
+  if (/ไม่ระบุ|ไม่ได้ระบุ|unspecified|unknown|^none$|^n\/a$/i.test(val)) return 'ไม่ระบุ';
+  if (/promptpay|พร้อมเพย์|qr/i.test(val)) return 'QR PromptPay';
+  if (/บัตรเครดิต|บัตรเดบิต|credit\s*card|debit\s*card|visa|mastercard|jcb/i.test(val)) return 'บัตรเครดิต';
   if (
     /โอน|ธนาคาร|bank|transfer|ไทยพาณิชย์|กสิกร|กรุงเทพ|กรุงไทย|กรุงศรี|ออมสิน|ทหารไทย|ธนชาต|scb|kbank|bbl|ktb|bay|ttb|gsb|ธ\./i.test(
       val
@@ -1075,43 +1086,162 @@ function normalizeOcrPaymentMethod(raw: unknown): string {
     return 'โอนเงินผ่านธนาคาร';
   }
   if (/เงินสด|cash/i.test(val)) return 'เงินสด';
-  if (/เช็ค|cheque|check|เครดิต|credit|เงินเชื่อ|อื่น|other/i.test(val)) return 'อื่นๆ';
-  return 'เงินสด';
+  if (/เครดิต|credit/i.test(val)) return 'ยังไม่ชำระ / เงินเชื่อ';
+  if (/อื่น|other/i.test(val)) return 'อื่นๆ';
+  return 'ไม่ระบุ';
+}
+
+function isValidThaiTaxId13(digits: string): boolean {
+  if (!/^\d{13}$/.test(digits)) return false;
+  let sum = 0;
+  for (let i = 0; i < 12; i++) {
+    sum += Number(digits[i]) * (13 - i);
+  }
+  const checkDigit = (11 - (sum % 11)) % 10;
+  return checkDigit === Number(digits[12]);
+}
+
+function normalizeTextForBuyerMatch(name: string): string {
+  return name
+    .replace(/บริษัท|จำกัด|\(มหาชน\)|ห้างหุ้นส่วนจำกัด|หจก\.|บจก\.|\(ไทยแลนด์\)|\(thailand\)|co\.,?\s*ltd\.?/gi, '')
+    .replace(/[\s.()\-_]/g, '')
+    .toLowerCase();
+}
+
+function bigramsDiceSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return 0;
+  const mapA = new Map<string, number>();
+  for (let i = 0; i < a.length - 1; i++) {
+    const bg = a.slice(i, i + 2);
+    mapA.set(bg, (mapA.get(bg) || 0) + 1);
+  }
+  let hits = 0;
+  for (let i = 0; i < b.length - 1; i++) {
+    const bg = b.slice(i, i + 2);
+    const cnt = mapA.get(bg) || 0;
+    if (cnt > 0) {
+      hits++;
+      mapA.set(bg, cnt - 1);
+    }
+  }
+  return (2 * hits) / (a.length + b.length - 2);
+}
+
+interface KnownBuyerHint {
+  name: string;
+  taxId: string;
+  address?: string;
+}
+
+function sanitizeTaxIdWithKnownBuyers(
+  rawTaxId: unknown,
+  roleLabel: 'ผู้ขาย' | 'ผู้ซื้อ',
+  entityName: string,
+  knownBuyers: KnownBuyerHint[]
+): { taxId: string; note?: string; warning?: string } {
+  let digits = String(rawTaxId || '').replace(/[^0-9]/g, '');
+  if (!digits) return { taxId: '' };
+
+  if (digits.length === 18 && isValidThaiTaxId13(digits.slice(0, 13))) {
+    digits = digits.slice(0, 13);
+  }
+
+  if (digits.length === 13 && isValidThaiTaxId13(digits)) {
+    return { taxId: digits };
+  }
+
+  // If 14 digits (common extra-digit OCR read like 01055334012292 -> 0105534012292)
+  if (digits.length === 14) {
+    const validDeletes = new Set<string>();
+    for (let i = 0; i < digits.length; i++) {
+      const cand = digits.slice(0, i) + digits.slice(i + 1);
+      if (isValidThaiTaxId13(cand)) {
+        validDeletes.add(cand);
+      }
+    }
+    if (roleLabel === 'ผู้ซื้อ' && knownBuyers.length > 0) {
+      const kbMatch = knownBuyers.find((kb) => validDeletes.has(kb.taxId));
+      if (kbMatch) {
+        return {
+          taxId: kbMatch.taxId,
+          note: `แก้ไขเลขผู้เสียภาษีผู้ซื้อ 14 หลัก (${digits}) เป็น ${kbMatch.taxId} ตาม Check Digit และฐานข้อมูลกิจการผู้ซื้อ`,
+        };
+      }
+    }
+    const adjacentDeletes = new Set<string>();
+    for (let i = 0; i < digits.length - 1; i++) {
+      if (digits[i] === digits[i + 1]) {
+        const cand = digits.slice(0, i) + digits.slice(i + 1);
+        if (isValidThaiTaxId13(cand)) adjacentDeletes.add(cand);
+      }
+    }
+    const hint = adjacentDeletes.size === 1 ? ` (เลขที่น่าจะถูกต้อง: ${Array.from(adjacentDeletes)[0]})` : '';
+    return {
+      taxId: digits,
+      warning: `เลขประจำตัวผู้เสียภาษี${roleLabel} (${digits}) มี ${digits.length} หลัก (ต้องมี 13 หลัก)${hint} กรุณาตรวจสอบ`,
+    };
+  }
+
+  return {
+    taxId: digits,
+    warning:
+      digits.length !== 13
+        ? `เลขประจำตัวผู้เสียภาษี${roleLabel} (${digits}) มี ${digits.length} หลัก (ต้องมี 13 หลัก) กรุณาตรวจสอบ`
+        : `เลขประจำตัวผู้เสียภาษี${roleLabel} (${digits}) ไม่ผ่านการตรวจ Check Digit 13 หลัก (กรุณาตรวจสอบ ${entityName || roleLabel})`,
+  };
 }
 
 async function runGeminiReceiptOcr(params: {
   base64Data: string;
   mimeType: string;
+  extraImages?: string[];
+  pdfText?: string;
+  knownBuyers?: KnownBuyerHint[];
   fileName?: string;
   categoryNames?: string[];
 }) {
   const startedAt = Date.now();
   const ai = getGeminiClient();
   const categoryListText =
-    Array.isArray(params.categoryNames) && params.categoryNames.length > 0
+    params.categoryNames && params.categoryNames.length > 0
       ? params.categoryNames.join(', ')
-      : 'ค่าวัสดุสิ้นเปลือง, ค่าน้ำมันเชื้อเพลิง, ค่าอาหารและเครื่องดื่ม, ค่าอุปกรณ์ไอทีและเครื่องมือ, ค่าบริการและค่าธรรมเนียม, ค่าใช้จ่ายเบ็ดเตล็ด';
+      : 'วัสดุก่อสร้าง, ค่าแรงงานช่าง/ผู้รับเหมา, น้ำมันเชื้อเพลิงและเดินทาง, ค่าสาธารณูปโภค (น้ำ/ไฟ/เน็ต), วัสดุสิ้นเปลืองและอุปกรณ์, ค่าเช่าเครื่องจักร/อุปกรณ์, ค่าอาหารและรับรองลูกค้า, ค่าธรรมเนียมและภาษี, อื่นๆ';
+
+  const knownBuyers = Array.isArray(params.knownBuyers) ? params.knownBuyers.slice(0, 5) : [];
+  const knownBuyersPromptText =
+    knownBuyers.length > 0
+      ? `ข้อมูลกิจการผู้ซื้ออ้างอิงในระบบ (ใช้ช่วยตรวจตัวสะกดชื่อภาษาไทย/อังกฤษและเลข 13 หลักเฉพาะเมื่อในบิลปรากฏชื่อคล้ายกันเท่านั้น ห้ามเติมเองถ้าบิลไม่มีชื่อผู้ซื้อหรือเป็นชื่อลูกค้ารายอื่น): ${knownBuyers
+          .map((kb) => `${kb.name} (Tax ID: ${kb.taxId})`)
+          .join('; ')}`
+      : '';
 
   const systemInstruction = [
     'คุณเป็นผู้เชี่ยวชาญด้านบัญชีไทยและ OCR เอกสารใบเสร็จรับเงิน/ใบกำกับภาษี (Thai Tax Invoice, Handwritten Cash Bill & Receipt OCR).',
-    'อ่านตัวเลขและตัวอักษรจากภาพหรือ PDF ตามความเป็นจริงอย่างแม่นยำที่สุด ห้ามคาดเดาหรือแต่งตัวเลขที่ไม่มีในเอกสารเด็ดขาด.',
+    'อ่านตัวเลขและตัวอักษรจากภาพ ชิ้นส่วนขยาย (cropped strips) ข้อความจาก PDF (ถ้ามี) อย่างละเอียดทีละตัวอักษร ห้ามคาดเดาหรือแต่งตัวเลขที่ไม่มีในเอกสารเด็ดขาด.',
     'กฎสำคัญในการแยกแยะข้อมูลเอกสาร:',
-    '1. documentType: หากหัวเอกสารหรือเนื้อหามีคำว่า "ใบกำกับภาษี" หรือ "Tax Invoice" (รวมถึง "ใบเสร็จรับเงิน/ใบกำกับภาษี", "ใบส่งของ/ใบกำกับภาษี", "Receipt / Tax Invoice") ให้ตอบ "tax_invoice" เสมอ; หากเป็นใบเสร็จรับเงินทั่วไป/บิลเงินสดที่ไม่มีคำว่าใบกำกับภาษี ให้ตอบ "receipt"; เอกสารอื่นๆ เช่น ใบเสนอราคา/ใบแจ้งหนี้ ให้ตอบ "other".',
-    '2. receiptNumber: อ่านเลขที่เอกสารจากช่อง "เลขที่ใบกำกับภาษี", "เลขที่ใบเสร็จ", "เลขที่เอกสาร", "เล่มที่/เลขที่", "Invoice No.", "Tax Inv. No.", "Receipt No.", "Doc No." ให้ครบทุกตัวอักษรและตัวเลข (บิลเงินสดเขียนมือมักมี "เล่มที่ ... เลขที่ ..." ให้อ่านเลขที่/เล่มที่ให้ครบ) ห้ามนำ "รหัสลูกค้า (Customer Code)" หรือ "เลขที่คำสั่งซื้อ (Order No.)" มาใส่แทนเลขที่ใบกำกับภาษี.',
-    '3. ผู้ขาย/ผู้ออกเอกสาร (Vendor/Issuer) อยู่ส่วนบนหรือตราประทับของเอกสาร: อ่าน vendorName (ชื่อบริษัท/ร้านค้าผู้ขาย หรือข้อความบนตรายางร้าน), vendorTaxId (เลขประจำตัวผู้เสียภาษี 13 หลักของผู้ขาย เฉพาะตัวเลข 13 หลัก ไม่รวมเลขสาขา หากไม่พบให้ส่ง ""), vendorAddress (ที่อยู่เต็มของผู้ขายตามหัวเอกสาร/ตรายาง หากไม่พบให้ส่ง "").',
-    '4. ผู้ซื้อ/ลูกค้า (Customer/Buyer) อยู่ในกรอบ "ลูกค้า / ผู้ซื้อ / นามลูกค้า / Bill To / Customer / นาม...": อ่าน customerName (ชื่อบริษัท/บุคคลผู้ซื้อ หากไม่พบให้ส่ง ""), customerTaxId (เลขประจำตัวผู้เสียภาษี 13 หลักของผู้ซื้อเท่านั้น ห้ามสลับกับเลขภาษีของผู้ขาย หากไม่พบให้ส่ง ""), customerAddress (ที่อยู่เต็มของผู้ซื้อ/ลูกค้า หากไม่พบให้ส่ง "").',
-    '5. paymentMethod: อ่านจากช่อง "วิธีการชำระ / ชำระโดย / Payment" แล้วเลือกตอบเป็นหนึ่งใน 5 ค่าต่อไปนี้เท่านั้น: "เงินสด", "บัตรเครดิต", "โอนเงินผ่านธนาคาร", "QR PromptPay", "อื่นๆ" (หากระบุชื่อธนาคารหรือเลขที่บัญชี เช่น ธ.ไทยพาณิชย์, กสิกร, โอนเงิน ให้ตอบ "โอนเงินผ่านธนาคาร").',
-    'กฎสำคัญในการอ่านยอดเงิน และบิลเขียนมือ/สำเนาคาร์บอน (Handwritten Receipts):',
-    '6. grandTotal คือ "ยอดรวมสุทธิ / ยอดชำระทั้งสิ้น / รวมเงิน / Net Total / Grand Total" เท่านั้น ห้ามนำยอด "เงินสดที่รับมา (Cash/Tendered)" หรือ "เงินทอน (Change)" มาใส่เป็น grandTotal เด็ดขาด.',
-    '7. สำหรับ "บิลเงินสดเขียนมือ" หรือ "บิลสำเนาคาร์บอน" ที่ลายมือหวัด ไม่ชัด หรือหมึกจาง:',
-    '   - ระวังตัวเลขเขียนมือที่คล้ายกัน: 1 กับ 7, 3 กับ 8, 4 กับ 9, 5 กับ 6, 0 กับ 6 และเลขไทย (๐-๙) หากมีการขีดฆ่า/เขียนทับ ให้ใช้ค่าที่แก้ไขล่าสุด.',
-    '   - ให้อ่าน "จำนวนเงินตัวอักษรภาษาไทย" ท้ายบิลเสมอ (เช่น "สองพันห้าร้อยบาทถ้วน", "สี่ร้อยห้าสิบบาทถ้วน") แล้วนำมาเทียบยืนยันกับตัวเลข grandTotal เพื่อป้องกันการอ่านลายมือตัวเลขผิด!',
-    '   - ตรวจสอบความถูกต้องทางคณิตศาสตร์ก่อนตอบ JSON: แต่ละบรรทัด quantity * unitPrice ต้องเท่ากับ amount และผลรวมของ items.amount ทั้งหมดต้องสอดคล้องกับ subtotal / grandTotal (หากตัวเลขใดอ่านได้กำกวม ให้ใช้ผลคูณและผลรวมแนวตั้งช่วยแยกแยะ แต่ห้ามเมคตัวเลข).',
-    '   - หากลายมือไม่ชัดเจนจนยอดรวมรายการไม่ตรงกับยอดท้ายบิล หรือตัวเลขคลุมเครือ ให้ตั้ง needsReview = true พร้อมอธิบายจุดที่ควรตรวจสอบใน reviewReasons.',
-    '8. หากบิลแสดงยอดก่อน VAT (subtotal) และ VAT 7% (vatAmount) แยกไว้ ให้อ่านตรงตามที่พิมพ์ในบิล; หากระบุรวม VAT 7% แต่ไม่แยก ให้ออก subtotal = round2(grandTotal / 1.07) และ vatAmount = round2(grandTotal - subtotal); หากไม่มี VAT ให้ vatAmount = 0 และ subtotal = grandTotal + discount.',
-    '9. วันที่พ.ศ. (เช่น 29/11/2569, 29 พ.ย. 69, ๒๙ พฤศจิกายน ๒๕๖๙) ให้แปลงเป็น ค.ศ. รูปแบบ YYYY-MM-DD เสมอ (พ.ศ. - 543 = ค.ศ.).',
-    '10. อ่านรายการสินค้าแต่ละบรรทัด (items) ให้ครบถ้วน; หากเป็น PDF หลายหน้าที่มีบิลแยกกันในแต่ละหน้า ให้อ่านข้อมูลของแต่ละหน้าแยกเป็นอิสระห้ามนำชื่อร้าน/เลขที่บิลหน้าแรกมาใส่ในหน้าถัดไป.',
-    `11. เลือก suggestedCategory ที่ใกล้เคียงที่สุดจากรายการนี้: [${categoryListText}].`,
+    '1. documentType: หากหัวเอกสารหรือเนื้อหามีคำว่า "ใบกำกับภาษี" หรือ "Tax Invoice" (รวมถึง "ใบเสร็จรับเงิน/ใบกำกับภาษี", "ใบส่งของ/ใบกำกับภาษี", "Receipt / Tax Invoice") ให้ตอบ "tax_invoice" เสมอ; หากเป็นใบเสร็จรับเงินทั่วไป/บิลเงินสดที่ไม่มีคำว่าใบกำกับภาษี ให้ตอบ "receipt"; เอกสารอื่นๆ เช่น ใบเสนอราคา/ใบแจ้งหนี้/ใบวางบิล (Invoice ที่ยังไม่ได้รับชำระ) ให้ตอบ "other".',
+    '2. receiptNumber: อ่านเลขที่เอกสารจากช่อง "เลขที่ใบกำกับภาษี", "เลขที่ใบเสร็จ", "เลขที่เอกสาร", "เล่มที่/เลขที่", "Invoice No.", "Tax Inv. No.", "Receipt No.", "Doc No." ให้ครบทุกตัวอักษรและตัวเลข ห้ามนำ "รหัสลูกค้า (Customer Code)" หรือ "เลขที่คำสั่งซื้อ (Order No.)" มาใส่แทนเลขที่ใบกำกับภาษี.',
+    '3. ผู้ขาย/ผู้ออกเอกสาร (Vendor/Issuer) อยู่ส่วนบนหรือตราประทับ: อ่าน vendorName, vendorTaxId (เฉพาะเลข 13 หลัก ไม่รวมเลขสาขา), vendorAddress.',
+    '4. ผู้ซื้อ/ลูกค้า (Customer/Buyer) อยู่ในกรอบ "ลูกค้า / ผู้ซื้อ / นามลูกค้า / Bill To / Sold To / Ship To / Customer / นาม...":',
+    '   - อ่าน customerName ทีละพยางค์และวรรณยุกต์อย่างแม่นยำ (ระวังสระ พยัญชนะ และการันต์ไทยที่คล้ายกัน เช่น ย/ล, อย์/อล์, ด/ต และคำทับศัพท์ภาษาอังกฤษ).',
+    '   - ค้นหา customerTaxId ให้ทั่วทั้งกรอบข้อมูลลูกค้าและบรรทัดใกล้เคียง (มองหาคำว่า "เลขประจำตัวผู้เสียภาษี", "Tax ID", "TIN", "VAT Reg No.", "สำนักงานใหญ่", "สาขา 00000") นับจำนวนหลักให้ครบ **13 หลักพอดี** (ห้ามเป็น 12 หรือ 14 หลัก และห้ามรวมเลขสาขา 00000 เข้าไปด้วย).',
+    '   - อ่าน customerAddress เต็มรูปแบบ หากไม่พบให้ส่ง "".',
+    ...(knownBuyersPromptText ? [`   - ${knownBuyersPromptText}`] : []),
+    '5. paymentMethod และ paymentDetail (ห้ามเดาวิธีชำระเงินเด็ดขาด!):',
+    '   - เลือกตอบ paymentMethod ได้เฉพาะค่าต่อไปนี้เท่านั้น: "เงินสด", "โอนเงินผ่านธนาคาร", "QR PromptPay", "บัตรเครดิต", "เช็คธนาคาร", "ยังไม่ชำระ / เงินเชื่อ", "ไม่ระบุ", "อื่นๆ".',
+    '   - หากในเอกสารระบุว่าชำระด้วย **เช็ค / Cheque** (เช่น "เช็คธนาคาร... เลขที่ ...") ให้ตอบ "เช็คธนาคาร" เสมอ (ห้ามตอบ "โอนเงินผ่านธนาคาร" หรือ "อื่นๆ"!) และระบุชื่อธนาคาร/เลขที่เช็คไว้ใน paymentDetail และ ocrNotes.',
+    '   - หากเอกสารเป็น **ใบแจ้งหนี้ / ใบวางบิล (Invoice)** ที่มีวันครบกำหนดชำระ (Due Date) และไม่มีตราประทับ "ได้รับเงินแล้ว / Paid" (แม้จะมีข้อมูลบัญชีธนาคารพิมพ์ไว้ท้ายบิลเพื่อให้โอนชำระในอนาคต) ให้ตอบ "ยังไม่ชำระ / เงินเชื่อ" (ห้ามเดาว่า "โอนเงินผ่านธนาคาร"!).',
+    '   - หากในบิลไม่ได้ระบุวิธีชำระเงินเลย ให้ตอบ "ไม่ระบุ" (ห้ามเดาว่าเป็นเงินสดหรือโอนเงิน).',
+    'กฎสำคัญในการอ่านรายการสินค้า ยอดเงิน และบิลเขียนมือ/บิลยาว:',
+    '6. ห้ามคำนวณย้อนกลับ (ห้ามหาร 1.07) เพื่อเปลี่ยน unitPrice หรือ amount ของรายการสินค้าเองเด็ดขาด! ตัวอย่างเช่น บิลน้ำมันที่พิมพ์ราคาต่อลิตรรวม VAT ไว้เท่าใด ต้องส่ง items[].unitPrice ตามตัวเลขที่พิมพ์บนบิลตรงๆ ห้ามหาร 1.07 ถอด VAT เอง.',
+    '7. ห้ามแต่งทศนิยม .01 / .02 / .04 เพื่อให้ผลรวมลงตัวหรือชดเชยภาษี! หากในบิลพิมพ์ลงท้าย .00 ให้อ่าน .00 ตามที่พิมพ์จริง และตรวจสอบว่า quantity * unitPrice = amount และผลรวมรายการสอดคล้องกับยอดรวมบนบิล.',
+    '8. grandTotal คือ "ยอดรวมสุทธิ / ยอดชำระทั้งสิ้น / รวมเงิน / Net Total / Grand Total" เท่านั้น ห้ามนำเงินสดรับมา (Cash) หรือเงินทอน (Change) มาใส่.',
+    '9. สำหรับ "บิลเงินสดเขียนมือ" หรือ "บิลสำเนาคาร์บอน": ระวังเลข 1/7, 3/8, 4/9, 5/6, 0/6, ๐-๙; ให้อ่าน "จำนวนเงินตัวอักษรภาษาไทย" ท้ายบิล (เช่น "สองพันห้าร้อยบาทถ้วน") มาเทียบยืนยันกับ grandTotal เสมอ; หากลายมือไม่ชัดหรือยอดไม่ตรง ให้ตั้ง needsReview = true พร้อมระบุเหตุผล.',
+    '10. หากบิลแสดงยอดก่อน VAT (subtotal) และ VAT 7% (vatAmount) แยกไว้ ให้อ่านตรงตามที่พิมพ์ในบิล; เฉพาะกรณีที่บิลระบุรวม VAT 7% แต่ไม่แยกยอดไว้เลย จึงค่อยคำนวณ subtotal = round2(grandTotal / 1.07) และ vatAmount = round2(grandTotal - subtotal) ที่ระดับสรุปท้ายบิลเท่านั้น.',
+    '11. วันที่ พ.ศ. (เช่น 29/11/2569, 29 พ.ย. 69, ๒๙ พฤศจิกายน ๒๕๖๙) แปลงเป็น ค.ศ. YYYY-MM-DD เสมอ (พ.ศ. - 543 = ค.ศ.).',
+    `12. เลือก suggestedCategory ที่ใกล้เคียงที่สุดจาก: [${categoryListText}].`,
   ].join('\n');
 
   const isPdf = params.mimeType === 'application/pdf';
@@ -1119,49 +1249,52 @@ async function runGeminiReceiptOcr(params: {
     documentType: {
       type: Type.STRING,
       description:
-        'Use "tax_invoice" if the document contains "ใบกำกับภาษี" or "Tax Invoice" (including "ใบเสร็จรับเงิน/ใบกำกับภาษี"); "receipt" for general receipts without Tax Invoice; "other" otherwise.',
+        'Use "tax_invoice" if the document contains "ใบกำกับภาษี" or "Tax Invoice" (including "ใบเสร็จรับเงิน/ใบกำกับภาษี"); "receipt" for general receipts without Tax Invoice; "other" for unpaid invoices (ใบแจ้งหนี้/ใบวางบิล) or quotations.',
     },
     documentDate: { type: Type.STRING, description: 'Document date in YYYY-MM-DD (Gregorian)' },
     receiptNumber: {
       type: Type.STRING,
       description:
-        'Exact Receipt No. / Tax Invoice No. / Invoice No. (เลขที่ใบกำกับภาษี / เลขที่ใบเสร็จ). Do NOT use Customer Code or Order No. unless no invoice/receipt number exists. Empty string if absent.',
+        'Exact Receipt No. / Tax Invoice No. / Invoice No. Do NOT use Customer Code or Order No. Empty string if absent.',
     },
     vendorName: { type: Type.STRING, description: 'Seller / Issuer company or shop name from document header' },
     vendorTaxId: {
       type: Type.STRING,
       description:
-        'Seller 13-digit Tax ID (เลขประจำตัวผู้เสียภาษีของผู้ขาย/ผู้ออกใบกำกับภาษี 13 หลัก ไม่รวมเลขสาขา). Empty string if absent.',
+        'Seller 13-digit Tax ID ONLY (13 digits, exclude 5-digit branch code 00000). Empty string if absent.',
     },
     vendorAddress: {
       type: Type.STRING,
-      description:
-        'Full address of the seller/issuer printed in the header (ที่อยู่ร้านค้า/ผู้ขาย รวมสำนักงานใหญ่หรือสาขาที่ออกเอกสาร). Empty string if absent.',
+      description: 'Full address of the seller/issuer. Empty string if absent.',
     },
     customerName: {
       type: Type.STRING,
       description:
-        'Buyer / Customer company or person name from Bill To / ชื่อลูกค้า / นามลูกค้า section. Empty string if absent.',
+        'Exact Buyer / Customer company or person name from Bill To / Sold To / ชื่อลูกค้า / นามลูกค้า. Verify every Thai vowel and consonant carefully. Empty string if absent.',
     },
     customerTaxId: {
       type: Type.STRING,
       description:
-        'Buyer / Customer 13-digit Tax ID (เลขประจำตัวผู้เสียภาษีของผู้ซื้อ 13 หลัก). Do not confuse with seller Tax ID. Empty string if absent.',
+        'Buyer / Customer 13-digit Tax ID ONLY (search near Tax ID / TIN / เลขประจำตัวผู้เสียภาษี / สาขา 00000 in Buyer block; exclude branch code 00000; strictly 13 digits). Empty string if absent.',
     },
     customerAddress: {
       type: Type.STRING,
-      description: 'Full address of the buyer/customer (ที่อยู่ผู้ซื้อ/ลูกค้า). Empty string if absent.',
+      description: 'Full address of the buyer/customer. Empty string if absent.',
     },
-    subtotal: { type: Type.NUMBER, description: 'Amount before VAT & discount' },
-    vatAmount: { type: Type.NUMBER, description: 'VAT 7% amount, 0 if no VAT' },
+    subtotal: { type: Type.NUMBER, description: 'Summary amount before VAT & discount printed on the bill' },
+    vatAmount: { type: Type.NUMBER, description: 'Summary VAT 7% amount printed on the bill, 0 if no VAT' },
     withholdingTax: { type: Type.NUMBER, description: 'WHT deducted, 0 if none' },
     discount: { type: Type.NUMBER, description: 'Discount amount, 0 if none' },
-    grandTotal: { type: Type.NUMBER, description: 'Final Net Total / Grand Total paid' },
+    grandTotal: { type: Type.NUMBER, description: 'Final Net Total / Grand Total' },
     currency: { type: Type.STRING, description: 'Currency code, default THB' },
     paymentMethod: {
       type: Type.STRING,
       description:
-        'Must be one of: "เงินสด", "บัตรเครดิต", "โอนเงินผ่านธนาคาร", "QR PromptPay", "อื่นๆ". Map bank names or bank transfers to "โอนเงินผ่านธนาคาร".',
+        'Must be one of: "เงินสด", "โอนเงินผ่านธนาคาร", "QR PromptPay", "บัตรเครดิต", "เช็คธนาคาร", "ยังไม่ชำระ / เงินเชื่อ", "ไม่ระบุ", "อื่นๆ". Use "เช็คธนาคาร" if paid by cheque (even with bank name). Use "ยังไม่ชำระ / เงินเชื่อ" for unpaid invoices with Due Date. Use "ไม่ระบุ" if not stated.',
+    },
+    paymentDetail: {
+      type: Type.STRING,
+      description: 'Exact payment note/cheque bank+number/due date if printed (e.g. "เช็คธนาคารกรุงเทพ เลขที่ 08213735" or "ครบกำหนด 30/11/2026"), empty string if none.',
     },
     suggestedCategory: { type: Type.STRING, description: 'Best matching expense category from provided list' },
     ocrNotes: { type: Type.STRING },
@@ -1174,8 +1307,14 @@ async function runGeminiReceiptOcr(params: {
         properties: {
           itemName: { type: Type.STRING },
           quantity: { type: Type.NUMBER },
-          unitPrice: { type: Type.NUMBER },
-          amount: { type: Type.NUMBER },
+          unitPrice: {
+            type: Type.NUMBER,
+            description: 'Exact unit price printed on this line item (DO NOT back-calculate / divide by 1.07).',
+          },
+          amount: {
+            type: Type.NUMBER,
+            description: 'Exact line amount printed on this line item (verify quantity * unitPrice).',
+          },
           pageNumber: { type: Type.INTEGER },
         },
       },
@@ -1222,50 +1361,84 @@ async function runGeminiReceiptOcr(params: {
     };
   }
 
-  const { response, modelUsed, fallbackTriggered } = await generateContentWithRetryAndFallback(ai, {
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          {
-            inlineData: {
-              mimeType: params.mimeType,
-              data: params.base64Data,
-            },
-          },
-          {
-            text: `อ่านข้อมูลใบเสร็จ/บิลเงินสด/ใบกำกับภาษีจากไฟล์ "${params.fileName || 'receipt'}" ให้ครบทุกช่อง ทั้งประเภทเอกสาร เลขที่ใบเสร็จ/ใบกำกับภาษี ชื่อและเลขประจำตัวผู้เสียภาษี 13 หลักและที่อยู่ของทั้งผู้ขายและผู้ซื้อ วันที่ (แปลง พ.ศ. เป็น YYYY-MM-DD) วิธีชำระเงิน รายการสินค้า (ตรวจ quantity * unitPrice และผลรวมรายการ) บาทตัวอักษรท้ายบิล และยอดเงิน แล้วส่งกลับเป็น JSON ตาม schema ที่กำหนด`,
-          },
-        ],
-      },
-    ],
-    config: {
-      systemInstruction,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: baseProperties,
-        required: [
-          'documentType',
-          'documentDate',
-          'receiptNumber',
-          'vendorName',
-          'vendorTaxId',
-          'vendorAddress',
-          'customerName',
-          'customerTaxId',
-          'customerAddress',
-          'subtotal',
-          'vatAmount',
-          'withholdingTax',
-          'discount',
-          'grandTotal',
-          'paymentMethod',
-          'items',
-        ],
+  const contentParts: Array<any> = [
+    {
+      inlineData: {
+        mimeType: params.mimeType,
+        data: params.base64Data,
       },
     },
+  ];
+
+  // Attach overlapping zoomed horizontal crops for long/tall receipts
+  const validExtraImages = Array.isArray(params.extraImages) ? params.extraImages.slice(0, 4) : [];
+  for (let idx = 0; idx < validExtraImages.length; idx++) {
+    try {
+      const parsedExtra = parseBase64Payload(validExtraImages[idx], 'image/jpeg', `crop_${idx + 1}.jpg`);
+      if (parsedExtra.mimeType.startsWith('image/')) {
+        contentParts.push({
+          inlineData: {
+            mimeType: parsedExtra.mimeType,
+            data: parsedExtra.base64Data,
+          },
+        });
+      }
+    } catch {
+      // skip invalid extra crop
+    }
+  }
+
+  const pdfTextSnippet = typeof params.pdfText === 'string' ? params.pdfText.trim().slice(0, 6500) : '';
+  const cropInstruction =
+    validExtraImages.length > 0
+      ? `\n[หมายเหตุภาพประกอบ: ภาพแรกคือภาพรวมทั้งหมด ส่วนอีก ${validExtraImages.length} ภาพถัดมาเป็นภาพซูมแบบแบ่งช่วงซ้อนทับจากบนลงล่างของบิลเดียวกันเพื่อให้อ่านตัวอักษรไทย เลขผู้เสียภาษี 13 หลัก และทศนิยมรายการสินค้าได้ชัดเจนขึ้น]`
+      : '';
+  const pdfTextSection = pdfTextSnippet
+    ? `\n\n[ข้อความดิบจาก PDF Text Layer — ใช้ตรวจสอบตัวสะกดชื่อบริษัท เลขที่บิล เลขผู้เสียภาษี 13 หลัก และตัวเลขราคาให้ถูกต้อง 100% ควบคู่กับภาพ]:\n"""\n${pdfTextSnippet}\n"""`
+    : '';
+
+  contentParts.push({
+    text: `อ่านข้อมูลใบเสร็จ/บิลเงินสด/ใบกำกับภาษี/ใบแจ้งหนี้จากไฟล์ "${params.fileName || 'receipt'}" ให้ครบทุกช่อง ทั้งประเภทเอกสาร เลขที่เอกสาร ชื่อและเลขประจำตัวผู้เสียภาษี 13 หลักและที่อยู่ของทั้งผู้ขายและผู้ซื้อ วันที่ (แปลง พ.ศ. เป็น YYYY-MM-DD) วิธีชำระเงิน (รวมเช็ค/ยังไม่ชำระ/ไม่ระบุ ห้ามเดา) รายการสินค้า (อ่านราคาต่อหน่วยตามจริง ห้ามหาร 1.07 เอง และตรวจ quantity * unitPrice กับผลรวมรายการ) บาทตัวอักษรท้ายบิล และยอดเงิน แล้วส่งกลับเป็น JSON ตาม schema ที่กำหนด${cropInstruction}${pdfTextSection}`,
   });
+
+  const { response, modelUsed, fallbackTriggered } = await generateContentWithRetryAndFallback(
+    ai,
+    {
+      contents: [
+        {
+          role: 'user',
+          parts: contentParts,
+        },
+      ],
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: baseProperties,
+          required: [
+            'documentType',
+            'documentDate',
+            'receiptNumber',
+            'vendorName',
+            'vendorTaxId',
+            'vendorAddress',
+            'customerName',
+            'customerTaxId',
+            'customerAddress',
+            'subtotal',
+            'vatAmount',
+            'withholdingTax',
+            'discount',
+            'grandTotal',
+            'paymentMethod',
+            'items',
+          ],
+        },
+      },
+    },
+    { primaryThinkingLevel: ThinkingLevel.MEDIUM }
+  );
 
   const rawText = (response.text || '{}').trim();
   const parsed = JSON.parse(rawText) as Record<string, any>;
@@ -1280,11 +1453,12 @@ async function runGeminiReceiptOcr(params: {
     ? parsed.items.map((it: any) => {
         const qty = numOrZero(it?.quantity) || 1;
         const amt = round2(Math.max(0, numOrZero(it?.amount)));
-        const unitP = numOrZero(it?.unitPrice) || (qty > 0 ? round2(amt / qty) : amt);
+        const rawUnitP = numOrZero(it?.unitPrice);
+        const unitP = rawUnitP > 0 ? Math.round(rawUnitP * 10000) / 10000 : qty > 0 ? round2(amt / qty) : amt;
         return {
           itemName: String(it?.itemName || 'รายการสินค้า/บริการ').trim(),
           quantity: qty,
-          unitPrice: round2(unitP),
+          unitPrice: unitP,
           amount: amt || round2(qty * unitP),
           pageNumber: Number(it?.pageNumber) || 1,
         };
@@ -1304,6 +1478,22 @@ async function runGeminiReceiptOcr(params: {
     ? parsed.reviewReasons.map((r: unknown) => String(r)).filter(Boolean)
     : [];
   let needsReview = Boolean(parsed.needsReview);
+  const autoNotes: string[] = [];
+
+  // Validate per-item arithmetic (catches .01/.04 OCR noise on items)
+  for (const it of items) {
+    if (it.quantity > 0 && it.unitPrice > 0 && it.amount > 0) {
+      const calcLine = round2(it.quantity * it.unitPrice);
+      if (Math.abs(calcLine - it.amount) > 0.1) {
+        needsReview = true;
+        reviewReasons.push(
+          `รายการ "${it.itemName}" (${it.quantity} × ${it.unitPrice} = ${calcLine.toLocaleString('th-TH', {
+            minimumFractionDigits: 2,
+          })}) ไม่ตรงกับยอดบรรทัด (${it.amount.toLocaleString('th-TH', { minimumFractionDigits: 2 })})`
+        );
+      }
+    }
+  }
 
   const expectedNet = round2(subtotal - discount + vatAmount - withholdingTax);
   if (grandTotal > 0 && Math.abs(expectedNet - grandTotal) > 1.0) {
@@ -1342,6 +1532,55 @@ async function runGeminiReceiptOcr(params: {
       ? 'tax_invoice'
       : 'receipt';
 
+  const vendorNameStr = String(parsed.vendorName || 'ไม่ระบุชื่อร้าน').trim();
+  let customerNameStr = String(parsed.customerName || '').trim();
+
+  const vendorTaxCheck = sanitizeTaxIdWithKnownBuyers(parsed.vendorTaxId, 'ผู้ขาย', vendorNameStr, []);
+  if (vendorTaxCheck.warning) {
+    needsReview = true;
+    reviewReasons.push(vendorTaxCheck.warning);
+  }
+
+  const customerTaxCheck = sanitizeTaxIdWithKnownBuyers(
+    parsed.customerTaxId,
+    'ผู้ซื้อ',
+    customerNameStr,
+    knownBuyers
+  );
+  if (customerTaxCheck.note) autoNotes.push(customerTaxCheck.note);
+  if (customerTaxCheck.warning) {
+    needsReview = true;
+    reviewReasons.push(customerTaxCheck.warning);
+  }
+
+  // If valid 13-digit customerTaxId matches a known buyer profile AND the scanned buyer name is visibly close (minor Thai OCR typo), align to verified spelling
+  if (customerTaxCheck.taxId && knownBuyers.length > 0) {
+    const matchedKb = knownBuyers.find((kb) => kb.taxId === customerTaxCheck.taxId);
+    if (matchedKb && customerNameStr) {
+      const sim = bigramsDiceSimilarity(
+        normalizeTextForBuyerMatch(customerNameStr),
+        normalizeTextForBuyerMatch(matchedKb.name)
+      );
+      if (sim >= 0.45 && customerNameStr !== matchedKb.name) {
+        autoNotes.push(`ปรับตัวสะกดชื่อผู้ซื้อจาก "${customerNameStr}" -> "${matchedKb.name}" ตามเลขผู้เสียภาษี ${matchedKb.taxId}`);
+        customerNameStr = matchedKb.name;
+      }
+    }
+  }
+
+  const paymentMethodVal = normalizeOcrPaymentMethod(parsed.paymentMethod, normalizedDocType);
+  const paymentDetailStr = String(parsed.paymentDetail || '').trim();
+  const baseNotes =
+    String(parsed.ocrNotes || '').trim() ||
+    `อ่านเอกสารจริงด้วย Gemini Vision OCR (${params.fileName || 'receipt'})`;
+  const combinedNotes = [
+    baseNotes,
+    paymentDetailStr ? `รายละเอียดการชำระ/กำหนดชำระ: ${paymentDetailStr}` : '',
+    ...autoNotes,
+  ]
+    .filter(Boolean)
+    .join(' | ');
+
   const pages = Array.isArray(parsed.pages)
     ? parsed.pages.map((p: any, idx: number) => ({
         pageNumber: Number(p?.pageNumber) || idx + 1,
@@ -1363,7 +1602,7 @@ async function runGeminiReceiptOcr(params: {
           ? p.items.map((it: any) => ({
               itemName: String(it?.itemName || 'รายการ').trim(),
               quantity: numOrZero(it?.quantity) || 1,
-              unitPrice: round2(numOrZero(it?.unitPrice)),
+              unitPrice: Math.round(numOrZero(it?.unitPrice) * 10000) / 10000,
               amount: round2(numOrZero(it?.amount)),
               pageNumber: Number(it?.pageNumber) || Number(p?.pageNumber) || idx + 1,
             }))
@@ -1380,11 +1619,11 @@ async function runGeminiReceiptOcr(params: {
       documentType: normalizedDocType,
       documentDate: normalizeOcrDateIso(parsed.documentDate),
       receiptNumber: String(parsed.receiptNumber || '').trim(),
-      vendorName: String(parsed.vendorName || 'ไม่ระบุชื่อร้าน').trim(),
-      vendorTaxId: String(parsed.vendorTaxId || '').replace(/[^0-9]/g, ''),
+      vendorName: vendorNameStr,
+      vendorTaxId: vendorTaxCheck.taxId,
       vendorAddress: String(parsed.vendorAddress || '').trim(),
-      customerName: String(parsed.customerName || '').trim(),
-      customerTaxId: String(parsed.customerTaxId || '').replace(/[^0-9]/g, ''),
+      customerName: customerNameStr,
+      customerTaxId: customerTaxCheck.taxId,
       customerAddress: String(parsed.customerAddress || '').trim(),
       subtotal,
       vatAmount,
@@ -1392,14 +1631,13 @@ async function runGeminiReceiptOcr(params: {
       discount,
       grandTotal,
       currency: String(parsed.currency || 'THB').trim() || 'THB',
-      paymentMethod: normalizeOcrPaymentMethod(parsed.paymentMethod),
+      paymentMethod: paymentMethodVal,
+      paymentDetail: paymentDetailStr,
       suggestedCategory: String(parsed.suggestedCategory || '').trim(),
       totalPagesRead: Number(parsed.totalPagesRead) || Math.max(1, pages.length),
       pages,
       items,
-      ocrNotes:
-        String(parsed.ocrNotes || '').trim() ||
-        `อ่านเอกสารจริงด้วย Gemini Vision OCR (${params.fileName || 'receipt'})`,
+      ocrNotes: combinedNotes,
       needsReview,
       reviewReasons,
     },
@@ -1591,14 +1829,28 @@ async function startServer() {
       return;
     }
     try {
-      const { imageBase64, mimeType, fileName, categoryNames } = (req.body || {}) as Record<
+      const { imageBase64, extraImages, pdfText, knownBuyers, mimeType, fileName, categoryNames } = (req.body || {}) as Record<
         string,
         unknown
       >;
       const parsed = parseBase64Payload(imageBase64, mimeType, fileName);
+      const safeKnownBuyers: KnownBuyerHint[] = Array.isArray(knownBuyers)
+        ? knownBuyers
+            .slice(0, 5)
+            .map((kb: any) => ({
+              name: String(kb?.name || '').trim(),
+              taxId: String(kb?.taxId || '').replace(/[^0-9]/g, ''),
+              address: String(kb?.address || '').trim(),
+            }))
+            .filter((kb) => kb.name && kb.taxId.length === 13)
+        : [];
+
       const result = await runGeminiReceiptOcr({
         base64Data: parsed.base64Data,
         mimeType: parsed.mimeType,
+        extraImages: Array.isArray(extraImages) ? extraImages.map((x) => String(x)) : undefined,
+        pdfText: typeof pdfText === 'string' ? pdfText : undefined,
+        knownBuyers: safeKnownBuyers,
         fileName: typeof fileName === 'string' ? fileName : undefined,
         categoryNames: Array.isArray(categoryNames)
           ? categoryNames.map((c) => String(c))

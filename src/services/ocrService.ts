@@ -11,6 +11,9 @@ async function fetchOcrWithTransientRetry(url: string, init: RequestInit): Promi
 
 export async function runRealReceiptOcr(params: {
   imageBase64: string;
+  extraImages?: string[];
+  pdfText?: string;
+  knownBuyers?: Array<{ name: string; taxId: string; address?: string }>;
   fileName?: string;
   mimeType?: string;
   categoryNames?: string[];
@@ -35,6 +38,9 @@ export async function runRealReceiptOcr(params: {
     },
     body: JSON.stringify({
       imageBase64: params.imageBase64,
+      extraImages: Array.isArray(params.extraImages) && params.extraImages.length > 0 ? params.extraImages : undefined,
+      pdfText: params.pdfText ? params.pdfText : undefined,
+      knownBuyers: Array.isArray(params.knownBuyers) && params.knownBuyers.length > 0 ? params.knownBuyers : undefined,
       fileName: params.fileName,
       mimeType: params.mimeType,
       categoryNames: params.categoryNames,

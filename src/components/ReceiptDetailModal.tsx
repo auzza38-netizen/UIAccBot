@@ -672,11 +672,17 @@ export const ReceiptDetailModal: React.FC<ReceiptDetailModalProps> = ({
                           className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-900"
                         >
                           <option value="เงินสด">เงินสด</option>
-                          <option value="โอนเงินธนาคาร">โอนเงินธนาคาร</option>
-                          <option value="พร้อมเพย์">พร้อมเพย์</option>
+                          <option value="โอนเงินผ่านธนาคาร">โอนเงินผ่านธนาคาร</option>
+                          <option value="QR PromptPay">QR PromptPay</option>
                           <option value="บัตรเครดิต">บัตรเครดิต</option>
-                          <option value="บัตรเดบิต">บัตรเดบิต</option>
-                          <option value="เช็ค">เช็ค</option>
+                          <option value="เช็คธนาคาร">เช็คธนาคาร</option>
+                          <option value="ยังไม่ชำระ / เงินเชื่อ">ยังไม่ชำระ / เงินเชื่อ</option>
+                          <option value="ไม่ระบุ">ไม่ระบุ</option>
+                          <option value="อื่นๆ">อื่นๆ</option>
+                          {/* Legacy saved values fallback */}
+                          {!['เงินสด', 'โอนเงินผ่านธนาคาร', 'QR PromptPay', 'บัตรเครดิต', 'เช็คธนาคาร', 'ยังไม่ชำระ / เงินเชื่อ', 'ไม่ระบุ', 'อื่นๆ'].includes(editForm.paymentMethod) && editForm.paymentMethod && (
+                            <option value={editForm.paymentMethod}>{editForm.paymentMethod}</option>
+                          )}
                         </select>
                       </div>
                     </div>

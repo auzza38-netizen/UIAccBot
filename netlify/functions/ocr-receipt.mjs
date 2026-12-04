@@ -20,11 +20,25 @@ export default async function handler(req) {
 
   try {
     const body = await req.json();
-    const { imageBase64, mimeType, fileName, categoryNames } = body || {};
+    const { imageBase64, extraImages, pdfText, knownBuyers, mimeType, fileName, categoryNames } = body || {};
     const parsed = parseBase64Payload(imageBase64, mimeType, fileName);
+    const safeKnownBuyers = Array.isArray(knownBuyers)
+      ? knownBuyers
+          .slice(0, 5)
+          .map((kb) => ({
+            name: String(kb?.name || '').trim(),
+            taxId: String(kb?.taxId || '').replace(/[^0-9]/g, ''),
+            address: String(kb?.address || '').trim(),
+          }))
+          .filter((kb) => kb.name && kb.taxId.length === 13)
+      : [];
+
     const result = await runGeminiReceiptOcr({
       base64Data: parsed.base64Data,
       mimeType: parsed.mimeType,
+      extraImages: Array.isArray(extraImages) ? extraImages.map((x) => String(x)) : undefined,
+      pdfText: typeof pdfText === 'string' ? pdfText : undefined,
+      knownBuyers: safeKnownBuyers,
       fileName: typeof fileName === 'string' ? fileName : undefined,
       categoryNames: Array.isArray(categoryNames) ? categoryNames.map(String) : undefined,
     });

@@ -17,8 +17,18 @@ import {
   Loader2,
   AlertTriangle,
   Sparkles,
+  Building2,
+  Plus,
+  Trash2,
 } from 'lucide-react';
 import { MASTER_ADMIN_EMAIL } from '../services/dbService';
+import {
+  KnownBuyerProfile,
+  buildKnownBuyersList,
+  isValidThaiTaxId,
+  loadSavedBuyerProfiles,
+  saveBuyerProfiles,
+} from '../utils/taxIdHelper';
 
 export const SettingsPage: React.FC = () => {
   const {
@@ -34,6 +44,58 @@ export const SettingsPage: React.FC = () => {
     null
   );
   const [isSeeding, setIsSeeding] = useState<boolean>(false);
+  const [buyerProfiles, setBuyerProfiles] = useState<KnownBuyerProfile[]>(() =>
+    loadSavedBuyerProfiles()
+  );
+  const [newBuyerName, setNewBuyerName] = useState('');
+  const [newBuyerTaxId, setNewBuyerTaxId] = useState('');
+  const [newBuyerAddress, setNewBuyerAddress] = useState('');
+  const [buyerFormMsg, setBuyerFormMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(
+    null
+  );
+
+  const autoLearnedBuyers = buildKnownBuyersList(receipts).filter(
+    (kb) => !buyerProfiles.some((saved) => saved.taxId && saved.taxId === kb.taxId)
+  );
+
+  const handleAddBuyerProfile = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = newBuyerName.trim();
+    const cleanTaxId = newBuyerTaxId.replace(/\D/g, '');
+    const cleanAddress = newBuyerAddress.trim();
+
+    if (!cleanName) {
+      setBuyerFormMsg({ type: 'error', text: 'กรุณากรอกชื่อบริษัท / ชื่อผู้ซื้อ' });
+      return;
+    }
+    if (cleanTaxId && !isValidThaiTaxId(cleanTaxId)) {
+      setBuyerFormMsg({
+        type: 'error',
+        text: 'เลขประจำตัวผู้เสียภาษีต้องมี 13 หลักและผ่านการตรวจสอบ Check Digit',
+      });
+      return;
+    }
+
+    const next = [
+      ...buyerProfiles.filter(
+        (p) => !(cleanTaxId && p.taxId === cleanTaxId) && p.name !== cleanName
+      ),
+      { name: cleanName, taxId: cleanTaxId, address: cleanAddress },
+    ];
+    setBuyerProfiles(next);
+    saveBuyerProfiles(next);
+    setNewBuyerName('');
+    setNewBuyerTaxId('');
+    setNewBuyerAddress('');
+    setBuyerFormMsg({ type: 'success', text: 'บันทึกข้อมูลกิจการผู้ซื้อสำหรับเทียบความถูกต้อง OCR แล้ว' });
+    setTimeout(() => setBuyerFormMsg(null), 4000);
+  };
+
+  const handleRemoveBuyerProfile = (index: number) => {
+    const next = buyerProfiles.filter((_, idx) => idx !== index);
+    setBuyerProfiles(next);
+    saveBuyerProfiles(next);
+  };
 
   const handleSeedSamples = async () => {
     setIsSeeding(true);
@@ -150,6 +212,137 @@ export const SettingsPage: React.FC = () => {
             </div>
           )}
         </div>
+      </div>
+
+      {/* Buyer Profile Settings Card for OCR Cross-Reference */}
+      <div className="bg-white border border-slate-200/90 rounded-xl p-5 sm:p-6 space-y-4">
+        <div className="flex items-start gap-3.5">
+          <div className="w-10 h-10 rounded-lg bg-teal-50 text-teal-700 flex items-center justify-center shrink-0">
+            <Building2 className="w-5 h-5" />
+          </div>
+          <div>
+            <h2 className="font-display font-semibold text-base text-slate-900">
+              ข้อมูลกิจการผู้ซื้อมาตรฐาน (สำหรับช่วยเทียบความถูกต้อง AI OCR)
+            </h2>
+            <p className="text-xs text-slate-500 leading-relaxed max-w-3xl mt-1">
+              บันทึกชื่อบริษัทและเลขประจำตัวผู้เสียภาษี 13 หลักของกิจการคุณไว้ เพื่อให้ระบบใช้อ้างอิงการสะกดคำภาษาไทยและแก้ไขกรณีเอกสารสแกนไม่ชัดหรือเลขผู้เสียภาษีอ่านซ้ำหลักโดยอัตโนมัติ (จัดเก็บในเบราว์เซอร์เครื่องนี้)
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={handleAddBuyerProfile} className="grid grid-cols-1 md:grid-cols-12 gap-2.5 pt-1 text-xs">
+          <div className="md:col-span-4">
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              ชื่อบริษัท / ผู้ซื้อมาตรฐาน <span className="text-rose-500">*</span>
+            </label>
+            <input
+              type="text"
+              value={newBuyerName}
+              onChange={(e) => setNewBuyerName(e.target.value)}
+              placeholder="เช่น บริษัท ... จำกัด"
+              className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900"
+            />
+          </div>
+          <div className="md:col-span-3">
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              เลขผู้เสียภาษี 13 หลัก
+            </label>
+            <input
+              type="text"
+              maxLength={18}
+              value={newBuyerTaxId}
+              onChange={(e) => setNewBuyerTaxId(e.target.value)}
+              placeholder="เลข 13 หลัก (ไม่ใส่สาขา)"
+              className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900 font-mono"
+            />
+          </div>
+          <div className="md:col-span-3">
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              ที่อยู่ (ไม่บังคับ)
+            </label>
+            <input
+              type="text"
+              value={newBuyerAddress}
+              onChange={(e) => setNewBuyerAddress(e.target.value)}
+              placeholder="ที่อยู่ตามภ.พ.20"
+              className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900"
+            />
+          </div>
+          <div className="md:col-span-2 flex items-end">
+            <button
+              type="submit"
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-[#0F766E] hover:bg-[#115E59] text-white font-semibold rounded-lg transition-colors cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>บันทึกข้อมูล</span>
+            </button>
+          </div>
+        </form>
+
+        {buyerFormMsg && (
+          <div
+            className={`p-2.5 rounded-lg text-xs font-medium border flex items-center gap-2 ${
+              buyerFormMsg.type === 'success'
+                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                : 'bg-rose-50 text-rose-800 border-rose-200'
+            }`}
+          >
+            {buyerFormMsg.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            )}
+            <span>{buyerFormMsg.text}</span>
+          </div>
+        )}
+
+        {(buyerProfiles.length > 0 || autoLearnedBuyers.length > 0) && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1 text-xs">
+            {buyerProfiles.map((bp, idx) => (
+              <div
+                key={`${bp.taxId || bp.name}-${idx}`}
+                className="flex items-start justify-between gap-3 p-3 rounded-lg border border-teal-200 bg-teal-50/40"
+              >
+                <div className="min-w-0">
+                  <div className="font-semibold text-slate-900 truncate">{bp.name}</div>
+                  <div className="font-mono text-[11px] text-teal-800 mt-0.5">
+                    Tax ID: {bp.taxId || '-'}
+                  </div>
+                  {bp.address && (
+                    <div className="text-[11px] text-slate-500 truncate mt-0.5">{bp.address}</div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleRemoveBuyerProfile(idx)}
+                  className="p-1.5 text-slate-400 hover:text-rose-600 rounded-md hover:bg-rose-50 cursor-pointer shrink-0"
+                  title="ลบข้อมูลกิจการนี้"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            ))}
+
+            {autoLearnedBuyers.map((ab, idx) => (
+              <div
+                key={`auto-${ab.taxId}-${idx}`}
+                className="flex items-start justify-between gap-3 p-3 rounded-lg border border-slate-200 bg-slate-50/70"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-semibold text-slate-800 truncate">{ab.name}</span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-200/80 text-slate-600 shrink-0">
+                      เรียนรู้จากบิลเดิม
+                    </span>
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-600 mt-0.5">
+                    Tax ID: {ab.taxId}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* System Policy Cards */}

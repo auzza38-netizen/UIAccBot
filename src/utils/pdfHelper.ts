@@ -105,6 +105,85 @@ export async function getPdfPageCount(
   return numPages;
 }
 
+async function extractOrderedPageText(page: pdfjsLib.PDFPageProxy): Promise<string> {
+  try {
+    const content = await page.getTextContent();
+    const rawItems = (content?.items || []) as Array<{
+      str?: string;
+      transform?: number[];
+      hasEOL?: boolean;
+    }>;
+    const chunks = rawItems
+      .filter((it) => typeof it.str === 'string' && it.str.trim().length > 0)
+      .map((it) => ({
+        str: String(it.str || '').trim(),
+        x: Array.isArray(it.transform) ? Number(it.transform[4]) || 0 : 0,
+        y: Array.isArray(it.transform) ? Number(it.transform[5]) || 0 : 0,
+      }));
+
+    if (chunks.length === 0) return '';
+
+    // Sort top-to-bottom (higher Y first in PDF coordinates), grouping close Y values into same line
+    chunks.sort((a, b) => {
+      if (Math.abs(b.y - a.y) > 4.5) return b.y - a.y;
+      return a.x - b.x;
+    });
+
+    const lines: string[] = [];
+    let currentLineY = chunks[0].y;
+    let currentLineTokens: Array<{ str: string; x: number }> = [];
+
+    for (const c of chunks) {
+      if (Math.abs(c.y - currentLineY) > 4.5) {
+        currentLineTokens.sort((a, b) => a.x - b.x);
+        lines.push(currentLineTokens.map((t) => t.str).join(' '));
+        currentLineY = c.y;
+        currentLineTokens = [{ str: c.str, x: c.x }];
+      } else {
+        currentLineTokens.push({ str: c.str, x: c.x });
+      }
+    }
+    if (currentLineTokens.length > 0) {
+      currentLineTokens.sort((a, b) => a.x - b.x);
+      lines.push(currentLineTokens.map((t) => t.str).join(' '));
+    }
+
+    const combined = lines.join('\n').trim();
+    return combined.length > 6500 ? combined.slice(0, 6500) : combined;
+  } catch {
+    return '';
+  }
+}
+
+export async function getPdfPageText(
+  dataUrlOrBase64: string,
+  pageNumber: number = 1,
+  password?: string
+): Promise<string> {
+  try {
+    const bytes = base64ToUint8Array(dataUrlOrBase64);
+    if (bytes.length < 16) return '';
+    const loadingTask = pdfjsLib.getDocument({
+      data: bytes,
+      password: password || undefined,
+    });
+    const pdfDoc = await loadingTask.promise;
+    try {
+      if (pageNumber < 1 || pageNumber > pdfDoc.numPages) return '';
+      const page = await pdfDoc.getPage(pageNumber);
+      return await extractOrderedPageText(page);
+    } finally {
+      if (typeof (pdfDoc as any).destroy === 'function') {
+        await (pdfDoc as any).destroy().catch(() => {});
+      } else if (typeof pdfDoc.cleanup === 'function') {
+        await pdfDoc.cleanup().catch(() => {});
+      }
+    }
+  } catch {
+    return '';
+  }
+}
+
 export async function renderPdfPagesToImages(
   dataUrlOrBase64: string,
   options?: {
@@ -114,7 +193,7 @@ export async function renderPdfPagesToImages(
     quality?: number;
     onPageRendered?: (pageNumber: number, totalPages: number) => void;
   }
-): Promise<Array<{ pageNumber: number; base64DataUrl: string }>> {
+): Promise<Array<{ pageNumber: number; base64DataUrl: string; extractedText?: string }>> {
   const bytes = base64ToUint8Array(dataUrlOrBase64);
   if (bytes.length < 16) {
     throw new Error('ไฟล์ PDF ว่างเปล่าหรือเสียหาย');
@@ -136,16 +215,19 @@ export async function renderPdfPagesToImages(
 
   const totalPages = pdfDoc.numPages;
   const maxPages = Math.min(totalPages, options?.maxPages ?? 30);
-  const maxDim = options?.maxDim ?? 1750;
-  const jpegQuality = options?.quality ?? 0.88;
-  const rendered: Array<{ pageNumber: number; base64DataUrl: string }> = [];
+  const targetWidth = options?.maxDim ?? 1650;
+  const jpegQuality = options?.quality ?? 0.9;
+  const rendered: Array<{ pageNumber: number; base64DataUrl: string; extractedText?: string }> = [];
 
   try {
     for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
       const page = await pdfDoc.getPage(pageNum);
       const baseViewport = page.getViewport({ scale: 1 });
-      const longestSide = Math.max(baseViewport.width, baseViewport.height, 1);
-      const targetScale = Math.min(2.4, Math.max(1.25, maxDim / longestSide));
+      // Width-aware scaling so tall/narrow thermal PDFs still render crisp (>=1500px wide),
+      // while capping maximum canvas height at 4200px to stay safely under browser canvas limits.
+      const widthScale = targetWidth / Math.max(baseViewport.width, 1);
+      const maxHeightScale = 4200 / Math.max(baseViewport.height, 1);
+      const targetScale = Math.min(2.8, maxHeightScale, Math.max(1.5, widthScale));
       const viewport = page.getViewport({ scale: targetScale });
 
       const canvas = document.createElement('canvas');
@@ -163,9 +245,12 @@ export async function renderPdfPagesToImages(
         canvas,
       }).promise;
 
+      const extractedText = await extractOrderedPageText(page);
+
       rendered.push({
         pageNumber: pageNum,
         base64DataUrl: canvas.toDataURL('image/jpeg', jpegQuality),
+        extractedText: extractedText || undefined,
       });
       options?.onPageRendered?.(pageNum, maxPages);
     }
@@ -182,6 +267,94 @@ export async function renderPdfPagesToImages(
   }
 
   return rendered;
+}
+
+/**
+ * For long/tall receipts (height / width > 1.75) or very dense A4 pages,
+ * produces overlapping high-resolution horizontal strip crops alongside the overview image
+ * so Gemini Vision reads small Thai vowels, 13-digit Tax IDs, and decimal totals clearly.
+ */
+export async function buildOcrImagePayloads(dataUrl: string): Promise<{
+  primaryImage: string;
+  extraImages: string[];
+}> {
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+    return { primaryImage: dataUrl, extraImages: [] };
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const w = img.width;
+      const h = img.height;
+      const aspect = h / Math.max(w, 1);
+
+      if (aspect <= 1.75 || h < 1500) {
+        resolve({ primaryImage: dataUrl, extraImages: [] });
+        return;
+      }
+
+      // Compute number of overlapping horizontal slices (2 to 4 strips)
+      const sliceCount = aspect > 3.2 ? 4 : aspect > 2.3 ? 3 : 2;
+      const sliceHeight = Math.ceil(h / sliceCount);
+      const overlap = Math.round(sliceHeight * 0.18);
+      const outWidth = Math.min(Math.max(w, 1100), 1650);
+
+      // Overview image (scaled cleanly within 2200px tall so layout context is intact)
+      let overviewImage = dataUrl;
+      if (h > 2400 || w > 1800) {
+        const scale = Math.min(2200 / h, 1600 / w, 1);
+        const ow = Math.max(1, Math.round(w * scale));
+        const oh = Math.max(1, Math.round(h * scale));
+        const oCanvas = document.createElement('canvas');
+        oCanvas.width = ow;
+        oCanvas.height = oh;
+        const oCtx = oCanvas.getContext('2d');
+        if (oCtx) {
+          oCtx.fillStyle = '#FFFFFF';
+          oCtx.fillRect(0, 0, ow, oh);
+          oCtx.drawImage(img, 0, 0, ow, oh);
+          overviewImage = oCanvas.toDataURL('image/jpeg', 0.86);
+        }
+      }
+
+      const extraImages: string[] = [];
+      const maxCombinedChars = 4_200_000;
+      let totalChars = overviewImage.length;
+
+      for (let i = 0; i < sliceCount; i++) {
+        const srcY = Math.max(0, i * sliceHeight - (i === 0 ? 0 : overlap));
+        const srcBottom = Math.min(h, (i + 1) * sliceHeight + (i === sliceCount - 1 ? 0 : overlap));
+        const srcH = Math.max(1, srcBottom - srcY);
+        const targetH = Math.round((srcH * outWidth) / Math.max(w, 1));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = outWidth;
+        canvas.height = Math.max(1, targetH);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) continue;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, srcY, w, srcH, 0, 0, canvas.width, canvas.height);
+
+        let sliceDataUrl = canvas.toDataURL('image/jpeg', 0.88);
+        if (totalChars + sliceDataUrl.length > maxCombinedChars) {
+          sliceDataUrl = canvas.toDataURL('image/jpeg', 0.72);
+        }
+        if (totalChars + sliceDataUrl.length <= maxCombinedChars) {
+          extraImages.push(sliceDataUrl);
+          totalChars += sliceDataUrl.length;
+        }
+      }
+
+      resolve({
+        primaryImage: overviewImage,
+        extraImages,
+      });
+    };
+    img.onerror = () => resolve({ primaryImage: dataUrl, extraImages: [] });
+    img.src = dataUrl;
+  });
 }
 
 /**
